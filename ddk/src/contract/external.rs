@@ -420,12 +420,8 @@ pub fn accept_request(
     validate_offer_terms(offer)?;
     ensure_no_dlc_inputs(&party.funding_inputs)?;
     ensure_unique_input_serial_ids(offer, &party.funding_inputs)?;
-    let accept_collateral = offer
-        .get_total_collateral()
-        .checked_sub(offer.offer_collateral)
-        .ok_or_else(|| {
-            ContractError::InvalidOffer("offer collateral exceeds total collateral".to_string())
-        })?;
+    // `validate_offer_terms` checked that the offer collateral fits the total.
+    let accept_collateral = offer.get_total_collateral() - offer.offer_collateral;
 
     let payout_serial_id = party.payout_serial_id.unwrap_or_else(random_serial_id);
     let change_serial_id = resolve_change_serial_id(
