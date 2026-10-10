@@ -1,18 +1,25 @@
 //! Funding PSBT construction, validation, finalization, and witness extraction.
 //!
 //! The PSBT is the universal signing boundary for funding inputs: every
-//! signing source (wallet, xpriv, descriptor, or external signer) produces
-//! finalized witnesses inside a PSBT, and the lifecycle functions extract wire
-//! [`FundingSignatures`] from it. PSBTs never contain private key material.
+//! signing source (wallet, xpriv, descriptor, browser extension, HSM, or
+//! hardware signer) signs the funding PSBT as either a BIP-174 Finalizer
+//! (`final_script_witness`) or a BIP-174 Signer (`partial_sigs` for P2WPKH,
+//! P2SH-P2WPKH, and 2-of-2 splice halves; `tap_key_sig` for Taproot key-path
+//! spends), and the lifecycle functions extract wire [`FundingSignatures`]
+//! from it. PSBTs never contain private key material.
 
 use bitcoin::psbt::Psbt;
 use bitcoin::script::PushBytesBuf;
 use bitcoin::sighash::EcdsaSighashType;
 use bitcoin::{ScriptBuf, Transaction, Witness};
-use ddk_messages::{AcceptDlc, FundingSignature, FundingSignatures, OfferDlc, WitnessElement};
+use ddk_dlc::secp256k1_zkp::PublicKey;
+use ddk_messages::{
+    AcceptDlc, FundingInput, FundingSignature, FundingSignatures, OfferDlc, WitnessElement,
+};
 
 use super::context::{
-    context_from_messages, decode_previous_transaction, funding_input_index, party_funding_inputs,
+    context_from_messages, decode_previous_transaction, funding_input_index,
+    funding_input_position, party_funding_inputs, previous_output,
 };
 use super::error::ContractError;
 use super::types::Party;
@@ -22,17 +29,22 @@ use super::types::Party;
 /// The PSBT contains, for every funding input: the `witness_utxo` (for SegWit
 /// inputs), the `non_witness_utxo` (the full previous transaction, which some
 /// signers require), the redeem script for P2SH-wrapped inputs, and the
-/// `SIGHASH_ALL` sighash type. Input order follows ascending funding input
-/// serial ids, matching the funding transaction.
+/// `SIGHASH_ALL` sighash type. A splice input also carries the previous
+/// contract's 2-of-2 `witness_script`, so a PSBT signer holding one of its two
+/// keys can produce that half of the signature. Input order follows ascending
+/// funding input serial ids, matching the funding transaction.
 pub fn create_funding_psbt(offer: &OfferDlc, accept: &AcceptDlc) -> Result<Psbt, ContractError> {
     let transactions = context_from_messages(offer, accept)?.transactions;
-    build_funding_psbt(offer, accept, transactions.fund)
+    build_funding_psbt(offer, &accept.funding_inputs, transactions.fund)
 }
 
 /// Builds the funding PSBT from an already rebuilt funding transaction.
+///
+/// Takes the accepting party's funding inputs rather than its message, so the
+/// PSBT can be built while the accept message is being made.
 pub(crate) fn build_funding_psbt(
     offer: &OfferDlc,
-    accept: &AcceptDlc,
+    accept_funding_inputs: &[FundingInput],
     mut funding_transaction: Transaction,
 ) -> Result<Psbt, ContractError> {
     // PSBT unsigned transactions must have empty script sigs; the P2SH-P2WPKH
@@ -43,14 +55,9 @@ pub(crate) fn build_funding_psbt(
     let mut psbt = Psbt::from_unsigned_tx(funding_transaction)
         .map_err(|e| ContractError::PsbtMismatch(format!("could not create PSBT: {e}")))?;
 
-    for input in offer.funding_inputs.iter().chain(&accept.funding_inputs) {
-        // DLC (splice) inputs are 2-of-2 multisig, not wallet-signable. Leave
-        // them as bare PSBT inputs (no witness UTXO / sighash) so wallet signers
-        // cannot match them; their witness is completed by the combine step.
-        if input.dlc_input.is_some() {
-            continue;
-        }
-        let input_index = funding_input_index(offer, accept, input.input_serial_id)?;
+    for input in offer.funding_inputs.iter().chain(accept_funding_inputs) {
+        let input_index =
+            funding_input_position(offer, accept_funding_inputs, input.input_serial_id)?;
         let previous_transaction = decode_previous_transaction(input)?;
         let outpoint = psbt.unsigned_tx.input[input_index].previous_output;
         if outpoint.txid != previous_transaction.compute_txid()
@@ -98,6 +105,14 @@ pub(crate) fn build_funding_psbt(
         if is_segwit {
             psbt.inputs[input_index].witness_utxo = Some(prevout.clone());
         }
+        // A wallet signer owns neither key of the 2-of-2, so it leaves the
+        // input alone; the two halves are combined in `finalize_sign`.
+        if let Some(dlc_input) = &input.dlc_input {
+            psbt.inputs[input_index].witness_script = Some(ddk_dlc::make_funding_redeemscript(
+                &dlc_input.local_fund_pubkey,
+                &dlc_input.remote_fund_pubkey,
+            ));
+        }
         psbt.inputs[input_index].non_witness_utxo = Some(previous_transaction);
         psbt.inputs[input_index].sighash_type = Some(EcdsaSighashType::All.into());
     }
@@ -142,9 +157,18 @@ pub(crate) fn ensure_matching_psbt(
     ensure_psbt_matches_funding_transaction(psbt, &transactions.fund)
 }
 
-/// Extracts one party's finalized funding witnesses from a PSBT.
+/// Extracts one party's funding signatures from a PSBT, in message order.
 ///
-/// The PSBT must already be verified against the rebuilt funding transaction.
+/// A wallet input contributes its `final_script_witness` when finalized, or is
+/// finalized here from a BIP-174 Signer's `partial_sigs` (P2WPKH /
+/// P2SH-P2WPKH) or `tap_key_sig` (Taproot key-path) using the prevout and
+/// redeem script carried by the wire message — so stripped hardware PSBTs that
+/// omit `witness_utxo` and `non_witness_utxo` work identically to full PSBTs.
+/// A splice input, which only the offering party contributes, cannot be
+/// finalized by one party: it contributes the party's half of the 2-of-2, the
+/// partial signature by the input's local funding key, as the one witness
+/// element the sign message carries for it. The PSBT must already be verified
+/// against the rebuilt funding transaction.
 pub(crate) fn extract_funding_signatures(
     offer: &OfferDlc,
     accept: &AcceptDlc,
@@ -155,16 +179,159 @@ pub(crate) fn extract_funding_signatures(
         .iter()
         .map(|input| {
             let input_index = funding_input_index(offer, accept, input.input_serial_id)?;
-            let witness = psbt.inputs[input_index]
-                .final_script_witness
-                .clone()
-                .filter(|witness| !witness.is_empty())
-                .ok_or(ContractError::MissingFinalizedInput { input_index })?;
+            let witness = match &input.dlc_input {
+                Some(dlc_input) => Witness::from_slice(&[required_splice_signature(
+                    psbt,
+                    input_index,
+                    &dlc_input.local_fund_pubkey,
+                )?]),
+                None => extract_wallet_witness(input, &psbt.inputs[input_index], input_index)?,
+            };
             Ok(funding_signature_from_witness(witness))
         })
         .collect::<Result<Vec<_>, ContractError>>()?;
 
     Ok(FundingSignatures { funding_signatures })
+}
+
+/// Returns `true` when `psbt_input` carries any wallet-input signature data
+/// (`final_script_witness`, `partial_sigs`, or `tap_key_sig`).
+pub(crate) fn has_wallet_signature(psbt_input: &bitcoin::psbt::Input) -> bool {
+    psbt_input
+        .final_script_witness
+        .as_ref()
+        .is_some_and(|witness| !witness.is_empty())
+        || !psbt_input.partial_sigs.is_empty()
+        || psbt_input.tap_key_sig.is_some()
+}
+
+/// Finds the matching P2WPKH `(public_key, signature)` in `psbt_input.partial_sigs`
+/// for `witness_script_pubkey` and constructs its finalized witness `[sig, pubkey]`.
+fn p2wpkh_witness_from_partial_sigs(
+    psbt_input: &bitcoin::psbt::Input,
+    witness_script_pubkey: &ScriptBuf,
+) -> Option<Witness> {
+    let (public_key, signature) =
+        psbt_input
+            .partial_sigs
+            .iter()
+            .find_map(|(public_key, signature)| {
+                public_key
+                    .wpubkey_hash()
+                    .ok()
+                    .filter(|hash| ScriptBuf::new_p2wpkh(hash) == *witness_script_pubkey)
+                    .map(|_| (*public_key, *signature))
+            })?;
+    Some(Witness::from_slice(&[
+        signature.to_vec(),
+        public_key.to_bytes(),
+    ]))
+}
+
+/// Extracts or finalizes a wallet input's witness from a PSBT input.
+///
+/// Prefers `final_script_witness` when present (BIP-174 Finalizer). Otherwise
+/// builds the witness from `partial_sigs` (native or P2SH-wrapped P2WPKH) or
+/// `tap_key_sig` (Taproot key-path), reading the spent script from `input`
+/// rather than `psbt_input.witness_utxo` so stripped PSBTs are accepted.
+pub(crate) fn extract_wallet_witness(
+    input: &FundingInput,
+    psbt_input: &bitcoin::psbt::Input,
+    input_index: usize,
+) -> Result<Witness, ContractError> {
+    if let Some(witness) = psbt_input
+        .final_script_witness
+        .as_ref()
+        .filter(|witness| !witness.is_empty())
+    {
+        return Ok(witness.clone());
+    }
+
+    if !has_wallet_signature(psbt_input) {
+        return Err(ContractError::MissingFinalizedInput { input_index });
+    }
+
+    let (_, prevout) = previous_output(input)?;
+    let program = if input.redeem_script.is_empty() {
+        &prevout.script_pubkey
+    } else if input.redeem_script.to_p2sh() == prevout.script_pubkey {
+        &input.redeem_script
+    } else {
+        return Err(ContractError::InvalidFundingInput(format!(
+            "funding input serial id {} redeem script does not match its previous output",
+            input.input_serial_id
+        )));
+    };
+
+    if program.is_p2wpkh() {
+        return p2wpkh_witness_from_partial_sigs(psbt_input, program).ok_or_else(|| {
+            ContractError::InvalidSignature(format!(
+                "PSBT input {input_index} does not have a partial signature matching its script"
+            ))
+        });
+    }
+
+    if program.is_p2tr() && input.redeem_script.is_empty() {
+        let tap_sig = psbt_input.tap_key_sig.ok_or_else(|| {
+            ContractError::InvalidSignature(format!(
+                "Taproot PSBT input {input_index} has no tap_key_sig"
+            ))
+        })?;
+        return Ok(Witness::from_slice(&[tap_sig.to_vec()]));
+    }
+
+    Err(ContractError::UnsupportedScriptType { input_index })
+}
+
+/// Writes a verified wallet witness onto a funding PSBT input, preserving its
+/// UTXO metadata and setting `final_script_sig` for P2SH-wrapped inputs.
+pub(crate) fn apply_verified_wallet_witness(
+    input: &FundingInput,
+    psbt_input: &mut bitcoin::psbt::Input,
+    witness: Witness,
+    input_index: usize,
+) -> Result<(), ContractError> {
+    psbt_input.final_script_witness = Some(witness);
+    if !input.redeem_script.is_empty() {
+        let push =
+            PushBytesBuf::try_from(input.redeem_script.as_bytes().to_vec()).map_err(|_| {
+                ContractError::InvalidFundingInput(format!(
+                    "PSBT input {input_index} redeem script is too long"
+                ))
+            })?;
+        psbt_input.final_script_sig = Some(ScriptBuf::builder().push_slice(push).into_script());
+    }
+    Ok(())
+}
+
+/// One half of a splice input's 2-of-2 signature: the partial signature
+/// `funding_pubkey` left on the input, or `None` when it left none. Verifying
+/// it is the caller's job.
+pub(crate) fn splice_signature(
+    psbt: &Psbt,
+    input_index: usize,
+    funding_pubkey: &PublicKey,
+) -> Option<bitcoin::ecdsa::Signature> {
+    psbt.inputs[input_index]
+        .partial_sigs
+        .get(&bitcoin::PublicKey::new(*funding_pubkey))
+        .copied()
+}
+
+/// [`splice_signature`] as a serialized DER signature + sighash byte, which
+/// must be there.
+pub(crate) fn required_splice_signature(
+    psbt: &Psbt,
+    input_index: usize,
+    funding_pubkey: &PublicKey,
+) -> Result<Vec<u8>, ContractError> {
+    splice_signature(psbt, input_index, funding_pubkey)
+        .map(|signature| signature.to_vec())
+        .ok_or_else(|| {
+            ContractError::InvalidSignature(format!(
+                "splice input {input_index} has no signature by {funding_pubkey}"
+            ))
+        })
 }
 
 /// Finalizes a signed P2WPKH or P2SH-P2WPKH PSBT input.
@@ -211,26 +378,14 @@ pub(crate) fn finalize_segwit_input(
         return Err(ContractError::UnsupportedScriptType { input_index });
     };
 
-    let (public_key, signature) = input
-        .partial_sigs
-        .iter()
-        .find_map(|(public_key, signature)| {
-            public_key
-                .wpubkey_hash()
-                .ok()
-                .filter(|hash| ScriptBuf::new_p2wpkh(hash) == witness_script_pubkey)
-                .map(|_| (*public_key, *signature))
-        })
-        .ok_or_else(|| {
+    let witness =
+        p2wpkh_witness_from_partial_sigs(input, &witness_script_pubkey).ok_or_else(|| {
             ContractError::InvalidFundingInput(format!(
                 "PSBT input {input_index} does not have a signature matching its script"
             ))
         })?;
 
-    input.final_script_witness = Some(Witness::from_slice(&[
-        signature.to_vec(),
-        public_key.to_bytes(),
-    ]));
+    input.final_script_witness = Some(witness);
     if let Some(redeem_script) = redeem_script {
         let push = PushBytesBuf::try_from(redeem_script.into_bytes()).map_err(|_| {
             ContractError::InvalidFundingInput(format!(

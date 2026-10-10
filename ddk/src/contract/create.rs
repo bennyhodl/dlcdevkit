@@ -1,7 +1,10 @@
 //! Offer creation and validation.
 
+use bitcoin::absolute::LOCK_TIME_THRESHOLD;
 use ddk_dlc::secp256k1_zkp::Secp256k1;
 use ddk_manager::contract::cet_records::validate_cet_records;
+use ddk_messages::contract_msgs::{ContractInfo, ContractInfoInner};
+use ddk_messages::oracle_msgs::OracleInfo;
 use ddk_messages::OfferDlc;
 
 use super::context::{ensure_protocol_version, validate_offer_funding_inputs};
@@ -35,14 +38,6 @@ pub fn create_offer(params: CreateOfferParams) -> Result<OfferDlc, ContractError
             .expect("system clock is before the unix epoch")
             .as_secs() as u32
     });
-    validate_offer_funding_inputs(&party.funding_inputs)?;
-    ddk_dlc::util::validate_fee_rate(fee_rate_per_vb)
-        .map_err(|e| ContractError::InvalidOffer(format!("invalid fee rate: {e}")))?;
-    if cet_locktime >= refund_locktime {
-        return Err(ContractError::InvalidOffer(
-            "refund locktime must be after the CET locktime".to_string(),
-        ));
-    }
     let mut input_serial_ids = party
         .funding_inputs
         .iter()
@@ -54,6 +49,13 @@ pub fn create_offer(params: CreateOfferParams) -> Result<OfferDlc, ContractError
             "funding input serial ids are not unique".to_string(),
         ));
     }
+
+    let fund_output_serial_id = fund_output_serial_id.unwrap_or_else(random_serial_id);
+    let change_serial_id = resolve_change_serial_id(
+        party.change_serial_id,
+        fund_output_serial_id,
+        ContractError::InvalidOffer,
+    )?;
 
     let offer = OfferDlc {
         protocol_version: PROTOCOL_VERSION,
@@ -67,34 +69,135 @@ pub fn create_offer(params: CreateOfferParams) -> Result<OfferDlc, ContractError
         offer_collateral,
         funding_inputs: party.funding_inputs,
         change_spk: party.change_spk,
-        change_serial_id: party.change_serial_id.unwrap_or_else(random_serial_id),
-        fund_output_serial_id: fund_output_serial_id.unwrap_or_else(random_serial_id),
+        change_serial_id,
+        fund_output_serial_id,
         fee_rate_per_vb,
         cet_locktime,
         refund_locktime,
         tlvs: Default::default(),
     };
 
+    let execution_infos = validate_offer_terms(&offer)?;
+    // Catch malformed payout or oracle data before the offer leaves this party.
+    for info in &execution_infos {
+        info.validate()?;
+    }
+
+    Ok(offer)
+}
+
+/// Resolves a party's `change_serial_id`, rejecting an explicit collision with
+/// `fund_output_serial_id` and drawing a non-colliding random id when omitted.
+pub(crate) fn resolve_change_serial_id(
+    requested: Option<u64>,
+    fund_output_serial_id: u64,
+    error: fn(String) -> ContractError,
+) -> Result<u64, ContractError> {
+    match requested {
+        Some(id) if id == fund_output_serial_id => Err(error(
+            "change serial id must differ from fund output serial id".to_string(),
+        )),
+        Some(id) => Ok(id),
+        None => Ok(loop {
+            let candidate = random_serial_id();
+            if candidate != fund_output_serial_id {
+                break candidate;
+            }
+        }),
+    }
+}
+
+/// Rejects malformed multi-oracle bounds (empty announcements, threshold 0, or
+/// threshold exceeding announcement count) before calling into helpers that
+/// assume at least one announcement and `1 <= threshold <= announcements.len()`.
+pub(crate) fn validate_oracle_info_bounds(
+    contract_info: &ContractInfo,
+) -> Result<(), ContractError> {
+    let infos: &[ContractInfoInner] = match contract_info {
+        ContractInfo::SingleContractInfo(single) => std::slice::from_ref(&single.contract_info),
+        ContractInfo::DisjointContractInfo(disjoint) => &disjoint.contract_infos,
+    };
+    for info in infos {
+        if let OracleInfo::Multi(multi) = &info.oracle_info {
+            if multi.oracle_announcements.is_empty() {
+                return Err(ContractError::InvalidOffer(
+                    "multi-oracle contract must have at least one oracle announcement".to_string(),
+                ));
+            }
+            if multi.threshold == 0
+                || usize::from(multi.threshold) > multi.oracle_announcements.len()
+            {
+                return Err(ContractError::InvalidOffer(format!(
+                    "multi-oracle threshold {} must be between 1 and {} announcements",
+                    multi.threshold,
+                    multi.oracle_announcements.len()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates an offer's protocol structure and CET records without applying a
+/// timeout policy, clock check, or oracle announcement validation.
+///
+/// Used by [`external::accept_request`](super::external::accept_request) so
+/// callers can supply their own timeout policy and oracle announcement
+/// validation (including non-standard announcement conventions such as extra
+/// enum nonces).
+pub(crate) fn validate_offer_terms(
+    offer: &OfferDlc,
+) -> Result<Vec<ddk_manager::contract::contract_info::ContractInfo>, ContractError> {
+    ensure_protocol_version(offer.protocol_version, ContractError::InvalidOffer)?;
+    validate_offer_funding_inputs(&offer.funding_inputs)?;
+    ddk_dlc::util::validate_fee_rate(offer.fee_rate_per_vb)
+        .map_err(|e| ContractError::InvalidOffer(format!("invalid fee rate: {e}")))?;
     if offer.offer_collateral > offer.get_total_collateral() {
         return Err(ContractError::InvalidOffer(
             "offer collateral exceeds total collateral".to_string(),
         ));
     }
+    if let ContractInfo::DisjointContractInfo(disjoint) = &offer.contract_info {
+        if disjoint.contract_infos.len() < 2 {
+            return Err(ContractError::InvalidOffer(
+                "Need at least two contract infos for disjoint contract".to_string(),
+            ));
+        }
+    }
+    validate_oracle_info_bounds(&offer.contract_info)?;
     offer
         .validate_cet_locktime()
         .map_err(|e| ContractError::InvalidOffer(e.to_string()))?;
-    // Catch malformed payout or oracle data before the offer leaves this party.
+    if offer.cet_locktime >= offer.refund_locktime {
+        return Err(ContractError::InvalidOffer(
+            "refund locktime must be after the CET locktime".to_string(),
+        ));
+    }
+    // Zero CET locktime means no locktime at all, so it is valid beside a
+    // refund locktime in either block-height or unix-timestamp units.
+    let same_locktime_units = offer.cet_locktime == 0
+        || (offer.cet_locktime < LOCK_TIME_THRESHOLD)
+            == (offer.refund_locktime < LOCK_TIME_THRESHOLD);
+    if !same_locktime_units {
+        return Err(ContractError::InvalidOffer(
+            "CET locktime and refund locktime must use the same units".to_string(),
+        ));
+    }
+    if offer.change_serial_id == offer.fund_output_serial_id {
+        return Err(ContractError::InvalidOffer(
+            "change serial id must differ from fund output serial id".to_string(),
+        ));
+    }
+    // A CET record the contract cannot carry is as much a reason to reject the
+    // offer as a malformed descriptor, and is checked before any accept exists.
     let execution_infos = ddk_manager::contract::execution_contract_infos(&offer.contract_info)?;
     if execution_infos.is_empty() {
         return Err(ContractError::InvalidOffer(
             "contract does not contain execution information".to_string(),
         ));
     }
-    for info in &execution_infos {
-        info.validate()?;
-    }
-
-    Ok(offer)
+    validate_cet_records(&execution_infos, offer.get_total_collateral(), &offer.tlvs)?;
+    Ok(execution_infos)
 }
 
 /// Validates an incoming offer's structure, oracle announcements, and timeout policy.
@@ -109,15 +212,7 @@ pub fn validate_offer(
     max_timeout_interval: u32,
     now_unix: u64,
 ) -> Result<(), ContractError> {
-    ensure_protocol_version(offer.protocol_version, ContractError::InvalidOffer)?;
-    validate_offer_funding_inputs(&offer.funding_inputs)?;
-    ddk_dlc::util::validate_fee_rate(offer.fee_rate_per_vb)
-        .map_err(|e| ContractError::InvalidOffer(format!("invalid fee rate: {e}")))?;
-    if offer.offer_collateral > offer.get_total_collateral() {
-        return Err(ContractError::InvalidOffer(
-            "offer collateral exceeds total collateral".to_string(),
-        ));
-    }
+    validate_offer_terms(offer)?;
     offer
         .validate(
             &Secp256k1::verification_only(),
@@ -126,9 +221,5 @@ pub fn validate_offer(
             now_unix,
         )
         .map_err(|e| ContractError::InvalidOffer(e.to_string()))?;
-    // A CET record the contract cannot carry is as much a reason to reject the
-    // offer as a malformed descriptor, and is checked before any accept exists.
-    let execution_infos = ddk_manager::contract::execution_contract_infos(&offer.contract_info)?;
-    validate_cet_records(&execution_infos, offer.get_total_collateral(), &offer.tlvs)?;
     Ok(())
 }
