@@ -23,8 +23,9 @@ pub enum ContractError {
     /// The PSBT does not match the funding transaction rebuilt from the wire messages.
     #[error("PSBT mismatch: {0}")]
     PsbtMismatch(String),
-    /// A PSBT input that must be signed does not have a finalized witness.
-    #[error("PSBT input {input_index} does not have a finalized witness")]
+    /// A PSBT input that must be signed has no finalized witness or supported
+    /// partial signature.
+    #[error("PSBT input {input_index} does not have a finalized witness or supported signature")]
     MissingFinalizedInput {
         /// The index of the input in the funding transaction.
         input_index: usize,
@@ -61,6 +62,12 @@ pub enum ContractError {
         /// The size the funding input declared.
         max_witness_len: usize,
     },
+    /// A signature produced for this party, by a signer outside the process
+    /// or with a key passed in, is missing, does not verify against the
+    /// transaction it was requested for, uses a sighash other than
+    /// `SIGHASH_ALL`, or comes in the wrong number.
+    #[error("invalid signature: {0}")]
+    InvalidSignature(String),
     /// An oracle attestation is malformed, forged, or does not correspond to
     /// the announcement of the oracle it claims to come from.
     #[error("invalid attestation: {0}")]

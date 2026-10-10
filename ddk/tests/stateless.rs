@@ -4,6 +4,8 @@
 //! party data, and PSBTs — no storage backend, contract manager, or
 //! blockchain client is constructed anywhere in this file.
 
+mod external_signer;
+
 use bdk_wallet::template::Bip49;
 use bdk_wallet::{KeychainKind, SignOptions, Wallet};
 use bitcoin::absolute::LockTime;
@@ -13,6 +15,9 @@ use bitcoin::psbt::Psbt;
 use bitcoin::sighash::{EcdsaSighashType, SighashCache};
 use bitcoin::transaction::Version;
 use bitcoin::{Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+use ddk::contract::external::{
+    self, ContractSignatures, ContractSigningRequest, FundingSigningRequest,
+};
 use ddk::contract::{
     accept_offer, advanced, chain_hash_from_network, create_dlc_splice_input,
     create_dlc_transactions, create_funding_psbt, create_offer, create_signed_dlc_transactions,
@@ -34,7 +39,7 @@ use ddk_messages::oracle_msgs::{
     OracleInfo, SingleOracleInfo,
 };
 use ddk_messages::{
-    AcceptDlc, FundingInput, OfferDlc, OverrideOutcome, PayoutScriptOverride,
+    AcceptDlc, CetAdaptorSignatures, FundingInput, OfferDlc, OverrideOutcome, PayoutScriptOverride,
     PayoutScriptOverrides, SignDlc, WitnessElement,
 };
 use std::str::FromStr;
@@ -1725,18 +1730,25 @@ fn complete_splice(splice_in: bool) -> (Transaction, PreparedSplice) {
     (funding_tx_b, prepared)
 }
 
-/// Asserts the completed funding transaction spends contract A's funding output
-/// with a valid, combined 2-of-2 witness.
-fn assert_splice_input_signed(funding_tx_b: &Transaction, prepared: &PreparedSplice) {
+/// Asserts the completed funding transaction spends the output `splice_input`
+/// names, contract A's funding output, with a valid, combined 2-of-2 witness.
+fn assert_splice_input_signed(
+    funding_tx_b: &Transaction,
+    unsigned_fund_b: &Transaction,
+    splice_input: &FundingInput,
+) {
+    let previous_transaction: Transaction =
+        bitcoin::consensus::deserialize(&splice_input.prev_tx).unwrap();
+    let fund_outpoint_a = OutPoint {
+        txid: previous_transaction.compute_txid(),
+        vout: splice_input.prev_tx_vout,
+    };
     let input_index = funding_tx_b
         .input
         .iter()
-        .position(|tx_in| tx_in.previous_output == prepared.fund_outpoint_a)
+        .position(|tx_in| tx_in.previous_output == fund_outpoint_a)
         .expect("splice funding transaction must spend contract A's funding output");
-    assert_eq!(
-        funding_tx_b.compute_txid(),
-        prepared.unsigned_fund_b.compute_txid()
-    );
+    assert_eq!(funding_tx_b.compute_txid(), unsigned_fund_b.compute_txid());
 
     let witness: Vec<Vec<u8>> = funding_tx_b.input[input_index]
         .witness
@@ -1746,7 +1758,7 @@ fn assert_splice_input_signed(funding_tx_b: &Transaction, prepared: &PreparedSpl
     assert_eq!(witness.len(), 4, "expected a 2-of-2 witness");
     assert!(witness[0].is_empty(), "multisig witness must start empty");
 
-    let dlc_input_info: ddk_dlc::dlc_input::DlcInputInfo = (&prepared.splice_input).into();
+    let dlc_input_info: ddk_dlc::dlc_input::DlcInputInfo = splice_input.into();
     let expected_script = ddk_dlc::make_funding_redeemscript(
         &dlc_input_info.local_fund_pubkey,
         &dlc_input_info.remote_fund_pubkey,
@@ -1763,7 +1775,7 @@ fn assert_splice_input_signed(funding_tx_b: &Transaction, prepared: &PreparedSpl
             [&witness[1], &witness[2]].into_iter().any(|signature| {
                 ddk_dlc::dlc_input::verify_dlc_funding_input_signature(
                     &secp,
-                    &prepared.unsigned_fund_b,
+                    unsigned_fund_b,
                     input_index,
                     &dlc_input_info,
                     signature.clone(),
@@ -1779,7 +1791,11 @@ fn assert_splice_input_signed(funding_tx_b: &Transaction, prepared: &PreparedSpl
 #[test]
 fn splice_in_completes_the_lifecycle() {
     let (funding_tx_b, prepared) = complete_splice(true);
-    assert_splice_input_signed(&funding_tx_b, &prepared);
+    assert_splice_input_signed(
+        &funding_tx_b,
+        &prepared.unsigned_fund_b,
+        &prepared.splice_input,
+    );
     let fund_value_b = create_dlc_transactions(&prepared.offer_b, &prepared.accept_b)
         .unwrap()
         .get_fund_output()
@@ -1793,7 +1809,11 @@ fn splice_in_completes_the_lifecycle() {
 #[test]
 fn splice_out_completes_the_lifecycle() {
     let (funding_tx_b, prepared) = complete_splice(false);
-    assert_splice_input_signed(&funding_tx_b, &prepared);
+    assert_splice_input_signed(
+        &funding_tx_b,
+        &prepared.unsigned_fund_b,
+        &prepared.splice_input,
+    );
     let fund_value_b = create_dlc_transactions(&prepared.offer_b, &prepared.accept_b)
         .unwrap()
         .get_fund_output()
@@ -2892,6 +2912,443 @@ fn an_accept_whose_collateral_overflows_the_total_is_rejected() {
     ));
 }
 
+// --- External signers ------------------------------------------------------
+//
+// A vault, an HSM or a hardware wallet holds a party's keys outside the
+// process. These tests run contracts through `ddk::contract::external` with
+// every key in an `ExternalSigner`; the code that runs the protocol never
+// holds one.
+
+/// One party's keys, apart from the code that runs the protocol: its contract
+/// funding key, the wallet key of its funding input, and its funding key of a
+/// contract it splices.
+struct ExternalSigner {
+    funding_secret_key: SecretKey,
+    xpriv: Xpriv,
+    derivation_path: DerivationPath,
+    prior_funding_secret_key: Option<SecretKey>,
+}
+
+impl ExternalSigner {
+    fn new(party: &PartySetup) -> Self {
+        Self {
+            funding_secret_key: party.funding_secret_key,
+            xpriv: party.xpriv,
+            derivation_path: party.derivation_path.clone(),
+            prior_funding_secret_key: None,
+        }
+    }
+
+    fn splicing(mut self, prior_funding_secret_key: SecretKey) -> Self {
+        self.prior_funding_secret_key = Some(prior_funding_secret_key);
+        self
+    }
+
+    fn sign_contract(&self, request: &ContractSigningRequest) -> ContractSignatures {
+        external_signer::sign_contract(request, &self.funding_secret_key)
+    }
+
+    /// Signs and finalizes the party's wallet input as a wallet outside DDK
+    /// does, then leaves its half of each splice input.
+    fn sign_funding(&self, request: &FundingSigningRequest) -> Psbt {
+        let secp = Secp256k1::new();
+        let signed = external_wallet_sign(
+            request.psbt.serialize(),
+            &self.xpriv,
+            &self.derivation_path,
+            &secp,
+        );
+        let mut psbt = Psbt::deserialize(&signed).unwrap();
+        if let Some(prior_funding_secret_key) = &self.prior_funding_secret_key {
+            external_signer::sign_splice_inputs(request, prior_funding_secret_key, &mut psbt);
+        }
+        psbt
+    }
+}
+
+/// An offer between two parties whose keys are held by external signers, and
+/// the accepting party's parameters for it.
+struct ExternalContract {
+    offer: OfferDlc,
+    accept_params: AcceptOfferParams,
+    offerer: ExternalSigner,
+    accepter: ExternalSigner,
+}
+
+/// A dual-funded enum contract, offered.
+fn externally_signed_offer(secp: &Secp256k1<All>) -> ExternalContract {
+    let offerer = PartySetup::new(secp, 71, NETWORK, Amount::from_sat(150_000), 1);
+    let accepter = PartySetup::new(secp, 72, NETWORK, Amount::from_sat(150_000), 2);
+    ExternalContract {
+        offer: create_offer(offer_params(
+            secp,
+            &offerer,
+            enum_contract_info(TOTAL_COLLATERAL),
+            Amount::from_sat(50_000),
+            NETWORK,
+            vec![offerer.funding_input.clone()],
+        ))
+        .unwrap(),
+        accept_params: AcceptOfferParams {
+            party: accepter.party_params(secp, vec![accepter.funding_input.clone()]),
+            min_timeout_interval: MIN_TIMEOUT,
+            max_timeout_interval: MAX_TIMEOUT,
+            now_unix: NOW_UNIX,
+        },
+        offerer: ExternalSigner::new(&offerer),
+        accepter: ExternalSigner::new(&accepter),
+    }
+}
+
+/// A funded contract A, and an offer of contract B that splices A's funding
+/// output and adds a wallet input of the offering party. Each signer holds its
+/// party's keys of both contracts. Also returns the splice input and A's
+/// temporary id.
+fn externally_signed_splice_offer(
+    secp: &Secp256k1<All>,
+) -> (ExternalContract, FundingInput, [u8; 32]) {
+    let (offerer_a, accepter_a, offer_a, accept_a) = enum_contract(secp, NETWORK);
+    let (sign_a, _) = fund_with_xpriv(secp, &offerer_a, &accepter_a, &offer_a, &accept_a);
+    let fund_value_a = create_dlc_transactions(&offer_a, &accept_a)
+        .unwrap()
+        .get_fund_output()
+        .value;
+    let splice_input = create_dlc_splice_input(
+        &offer_a,
+        &accept_a,
+        &sign_a,
+        Party::Offer,
+        Some(900),
+        DLC_INPUT_MAX_WITNESS_LEN,
+    )
+    .unwrap();
+
+    let offerer_b = PartySetup::new(secp, 75, NETWORK, Amount::from_sat(200_000), 10);
+    let accepter_b = PartySetup::new(secp, 76, NETWORK, Amount::from_sat(200_000), 11);
+    let collateral = fund_value_a + Amount::from_sat(40_000);
+    let contract = ExternalContract {
+        offer: create_offer(offer_params(
+            secp,
+            &offerer_b,
+            enum_contract_info(collateral),
+            collateral,
+            NETWORK,
+            vec![splice_input.clone(), offerer_b.funding_input.clone()],
+        ))
+        .unwrap(),
+        accept_params: AcceptOfferParams {
+            party: accepter_b.party_params(secp, vec![]),
+            min_timeout_interval: MIN_TIMEOUT,
+            max_timeout_interval: MAX_TIMEOUT,
+            now_unix: NOW_UNIX,
+        },
+        offerer: ExternalSigner::new(&offerer_b).splicing(offerer_a.funding_secret_key),
+        accepter: ExternalSigner::new(&accepter_b).splicing(accepter_a.funding_secret_key),
+    };
+    (contract, splice_input, offer_a.temporary_contract_id)
+}
+
+/// The accept message, made by the accepting party's signer, and what the
+/// offering party is then asked to sign.
+fn sign_request_for(contract: &ExternalContract) -> (AcceptDlc, external::SignRequest) {
+    let request =
+        external::accept_request(&contract.offer, contract.accept_params.party.clone()).unwrap();
+    let signatures = contract.accepter.sign_contract(request.contract());
+    let funding_psbt = request.funding().psbt.clone();
+    let accept = external::complete_accept(request, signatures, &funding_psbt)
+        .unwrap()
+        .accept;
+    let request = external::sign_request(&contract.offer, &accept).unwrap();
+    (accept, request)
+}
+
+/// Runs `contract` from its offer to a complete funding transaction, every
+/// signature made by the two external signers.
+fn fund_with_external_signers(contract: &ExternalContract) -> (AcceptDlc, SignDlc, Transaction) {
+    let (accept, request) = sign_request_for(contract);
+    let signatures = contract.offerer.sign_contract(request.contract());
+    let funding_psbt = contract.offerer.sign_funding(request.funding());
+    let sign = external::complete_sign(request, signatures, &funding_psbt)
+        .unwrap()
+        .sign;
+
+    let request = external::finalize_request(&contract.offer, &accept, &sign).unwrap();
+    let funding_psbt = contract.accepter.sign_funding(request.funding());
+    let funding_transaction = external::complete_finalize(request, &funding_psbt).unwrap();
+    (accept, sign, funding_transaction)
+}
+
+#[test]
+fn external_signers_fund_a_contract_that_settles() {
+    let secp = Secp256k1::new();
+    let contract = externally_signed_offer(&secp);
+
+    // The adaptor points a signer is asked for are the offer's, whoever asks.
+    let request =
+        external::accept_request(&contract.offer, contract.accept_params.party.clone()).unwrap();
+    assert_eq!(
+        request.contract().adaptor_points,
+        advanced::cet_adaptor_points(&contract.offer).unwrap()
+    );
+
+    let (accept, sign, funding_transaction) = fund_with_external_signers(&contract);
+    assert_funding_transaction_complete(&funding_transaction, &contract.offer, &accept);
+
+    // Settlement verifies both parties' signatures from the messages, so a
+    // contract the signers made settles like any other.
+    let cet = sign_cet(
+        &contract.offer,
+        &accept,
+        &sign,
+        &contract.offerer.funding_secret_key,
+        &[(0, oracle_attestation(vec!["up".to_string()]))],
+    )
+    .unwrap();
+    assert_spends_funding_output(&cet, &contract.offer, &accept, &funding_transaction);
+    let refund = sign_refund(
+        &contract.offer,
+        &accept,
+        &sign,
+        &contract.accepter.funding_secret_key,
+    )
+    .unwrap();
+    assert_spends_funding_output(&refund, &contract.offer, &accept, &funding_transaction);
+}
+
+#[test]
+fn external_signers_splice_a_contract() {
+    let secp = Secp256k1::new();
+    let (contract, splice_input, temporary_contract_id_a) = externally_signed_splice_offer(&secp);
+    let (accept, sign, funding_transaction) = fund_with_external_signers(&contract);
+
+    let transactions = create_dlc_transactions(&contract.offer, &accept).unwrap();
+    assert_splice_input_signed(&funding_transaction, &transactions.fund, &splice_input);
+    // A signer that derives a key per contract finds its key of contract A
+    // from the request alone.
+    let request = external::sign_request(&contract.offer, &accept).unwrap();
+    assert_eq!(
+        request.funding().splice_inputs[0].temporary_contract_id,
+        temporary_contract_id_a
+    );
+
+    sign_cet(
+        &contract.offer,
+        &accept,
+        &sign,
+        &contract.accepter.funding_secret_key,
+        &[(0, oracle_attestation(vec!["down".to_string()]))],
+    )
+    .unwrap();
+}
+
+#[test]
+fn completion_rejects_a_changed_funding_transaction() {
+    let secp = Secp256k1::new();
+    let contract = externally_signed_offer(&secp);
+    let (_, request) = sign_request_for(&contract);
+    let signatures = contract.offerer.sign_contract(request.contract());
+    let mut funding_psbt = contract.offerer.sign_funding(request.funding());
+    funding_psbt.unsigned_tx.output[0].value += Amount::from_sat(1);
+    assert!(matches!(
+        external::complete_sign(request, signatures, &funding_psbt),
+        Err(ContractError::PsbtMismatch(_))
+    ));
+}
+
+#[test]
+fn completion_rejects_signatures_by_the_wrong_key() {
+    let secp = Secp256k1::new();
+    let foreign_key = SecretKey::from_slice(&[99; 32]).unwrap();
+
+    // The refund and CETs, signed with a key that is not the contract's.
+    let contract = externally_signed_offer(&secp);
+    let request =
+        external::accept_request(&contract.offer, contract.accept_params.party.clone()).unwrap();
+    let signatures = external_signer::sign_contract(request.contract(), &foreign_key);
+    let funding_psbt = request.funding().psbt.clone();
+    assert!(matches!(
+        external::complete_accept(request, signatures, &funding_psbt),
+        Err(ContractError::InvalidSignature(_))
+    ));
+
+    // A splice half, signed with a key that is not the previous contract's.
+    let (mut contract, _, _) = externally_signed_splice_offer(&secp);
+    contract.offerer.prior_funding_secret_key = Some(foreign_key);
+    let (_, request) = sign_request_for(&contract);
+    let signatures = contract.offerer.sign_contract(request.contract());
+    let funding_psbt = contract.offerer.sign_funding(request.funding());
+    assert!(matches!(
+        external::complete_sign(request, signatures, &funding_psbt),
+        Err(ContractError::InvalidSignature(_))
+    ));
+
+    // The accepting party's splice half, signed at accept with a key that is
+    // not the previous contract's.
+    let (contract, _, _) = externally_signed_splice_offer(&secp);
+    let request =
+        external::accept_request(&contract.offer, contract.accept_params.party.clone()).unwrap();
+    let signatures = contract.accepter.sign_contract(request.contract());
+    let mut funding_psbt = request.funding().psbt.clone();
+    external_signer::sign_splice_inputs(request.funding(), &foreign_key, &mut funding_psbt);
+    assert!(matches!(
+        external::complete_accept(request, signatures, &funding_psbt),
+        Err(ContractError::InvalidSignature(_))
+    ));
+}
+
+#[test]
+fn completion_rejects_a_sighash_other_than_all() {
+    let secp = Secp256k1::new();
+
+    let contract = externally_signed_offer(&secp);
+    let request =
+        external::accept_request(&contract.offer, contract.accept_params.party.clone()).unwrap();
+    let mut signatures = contract.accepter.sign_contract(request.contract());
+    signatures.refund_signature.sighash_type = EcdsaSighashType::SinglePlusAnyoneCanPay;
+    let funding_psbt = request.funding().psbt.clone();
+    assert!(matches!(
+        external::complete_accept(request, signatures, &funding_psbt),
+        Err(ContractError::InvalidSignature(_))
+    ));
+
+    let (contract, _, _) = externally_signed_splice_offer(&secp);
+    let (_, request) = sign_request_for(&contract);
+    let signatures = contract.offerer.sign_contract(request.contract());
+    let mut funding_psbt = contract.offerer.sign_funding(request.funding());
+    let splice_index = request.funding().splice_inputs[0].input_index;
+    for signature in funding_psbt.inputs[splice_index].partial_sigs.values_mut() {
+        signature.sighash_type = EcdsaSighashType::NonePlusAnyoneCanPay;
+    }
+    assert!(matches!(
+        external::complete_sign(request, signatures, &funding_psbt),
+        Err(ContractError::InvalidSignature(_))
+    ));
+}
+
+#[test]
+fn completion_rejects_a_wrong_number_of_adaptor_signatures() {
+    let secp = Secp256k1::new();
+    let contract = externally_signed_offer(&secp);
+    let request =
+        external::accept_request(&contract.offer, contract.accept_params.party.clone()).unwrap();
+    let mut signatures = contract.accepter.sign_contract(request.contract());
+    signatures.cet_adaptor_signatures.pop();
+    let funding_psbt = request.funding().psbt.clone();
+    match external::complete_accept(request, signatures, &funding_psbt) {
+        Err(ContractError::InvalidSignature(message)) => {
+            assert!(message.contains("adaptor signatures"), "{message}");
+        }
+        other => panic!("expected an invalid signature error, got {:?}", other.err()),
+    }
+}
+
+#[test]
+fn a_signer_that_signs_its_splice_halves_at_accept_finalizes_without_signing_again() {
+    let secp = Secp256k1::new();
+    let (contract, splice_input, _) = externally_signed_splice_offer(&secp);
+
+    // One batch at accept, as an HSM signs: the refund, the CETs and the
+    // accepting party's half of the splice input.
+    let request =
+        external::accept_request(&contract.offer, contract.accept_params.party.clone()).unwrap();
+    let signatures = contract.accepter.sign_contract(request.contract());
+    let mut funding_psbt = request.funding().psbt.clone();
+    external_signer::sign_splice_inputs(
+        request.funding(),
+        &contract.accepter.prior_funding_secret_key.unwrap(),
+        &mut funding_psbt,
+    );
+    let accepted = external::complete_accept(request, signatures, &funding_psbt).unwrap();
+    assert!(accepted.all_splice_inputs_signed());
+    assert!(accepted.missing_splice_inputs().is_empty());
+
+    let request = external::sign_request(&contract.offer, &accepted.accept).unwrap();
+    let signatures = contract.offerer.sign_contract(request.contract());
+    let offer_psbt = contract.offerer.sign_funding(request.funding());
+    let sign = external::complete_sign(request, signatures, &offer_psbt)
+        .unwrap()
+        .sign;
+
+    // The accepting party puts no wallet inputs into this contract, so the
+    // PSBT kept from accept completes the funding transaction as it is.
+    let request = external::finalize_request(&contract.offer, &accepted.accept, &sign).unwrap();
+    let funding_transaction = external::complete_finalize(request, &accepted.funding_psbt).unwrap();
+    assert_splice_input_signed(
+        &funding_transaction,
+        &accepted.transactions.fund,
+        &splice_input,
+    );
+}
+
+#[test]
+fn an_accept_request_made_again_from_its_serial_ids_is_the_same_request() {
+    let secp = Secp256k1::new();
+    let contract = externally_signed_offer(&secp);
+    let mut party = contract.accept_params.party.clone();
+    assert_eq!(party.payout_serial_id, None);
+    assert_eq!(party.change_serial_id, None);
+    let first = external::accept_request(&contract.offer, party.clone()).unwrap();
+
+    // A signer that crashed is asked again with the ids the first request drew.
+    party.payout_serial_id = Some(first.payout_serial_id());
+    party.change_serial_id = Some(first.change_serial_id());
+    let again = external::accept_request(&contract.offer, party).unwrap();
+    assert_eq!(again.contract(), first.contract());
+    assert_eq!(again.funding(), first.funding());
+}
+
+/// Flips a bit of the signature in the finalized witness of a funding PSBT
+/// input: still a well-formed signature, no longer one over the transaction.
+fn tamper_finalized_witness(psbt: &mut Psbt, input_index: usize) {
+    let witness = psbt.inputs[input_index]
+        .final_script_witness
+        .as_ref()
+        .unwrap();
+    let mut elements: Vec<Vec<u8>> = witness.iter().map(<[u8]>::to_vec).collect();
+    elements[0][10] ^= 1;
+    psbt.inputs[input_index].final_script_witness = Some(Witness::from_slice(&elements));
+}
+
+#[test]
+fn completion_rejects_a_wallet_witness_that_does_not_verify() {
+    let secp = Secp256k1::new();
+    let contract = externally_signed_offer(&secp);
+
+    // The offering party's signer returns a bad witness for its wallet input.
+    let (accept, request) = sign_request_for(&contract);
+    let signatures = contract.offerer.sign_contract(request.contract());
+    let mut funding_psbt = contract.offerer.sign_funding(request.funding());
+    tamper_finalized_witness(
+        &mut funding_psbt,
+        offer_input_index(&contract.offer, &accept),
+    );
+    assert!(matches!(
+        external::complete_sign(request, signatures, &funding_psbt),
+        Err(ContractError::InvalidSignature(_))
+    ));
+
+    // The accepting party's signer does, at finalize.
+    let request = external::sign_request(&contract.offer, &accept).unwrap();
+    let signatures = contract.offerer.sign_contract(request.contract());
+    let funding_psbt = contract.offerer.sign_funding(request.funding());
+    let sign = external::complete_sign(request, signatures, &funding_psbt)
+        .unwrap()
+        .sign;
+    let request = external::finalize_request(&contract.offer, &accept, &sign).unwrap();
+    let mut funding_psbt = contract.accepter.sign_funding(request.funding());
+    let accept_input_index = advanced::funding_input_index(
+        &contract.offer,
+        &accept,
+        accept.funding_inputs[0].input_serial_id,
+    )
+    .unwrap();
+    tamper_finalized_witness(&mut funding_psbt, accept_input_index);
+    assert!(matches!(
+        external::complete_finalize(request, &funding_psbt),
+        Err(ContractError::InvalidSignature(_))
+    ));
+}
+
 /// A dual-funded enum contract, signed by both parties through the PSBT
 /// lifecycle. Each party funds one P2WPKH UTXO worth 150,000 sats.
 fn signed_enum_contract() -> (PartySetup, PartySetup, OfferDlc, AcceptDlc, SignDlc) {
@@ -3109,7 +3566,11 @@ fn a_splice_half_may_carry_its_key_but_nothing_else() {
         std::slice::from_ref(&accept_splice_key),
     )
     .unwrap();
-    assert_splice_input_signed(&funding_tx_b, &prepared);
+    assert_splice_input_signed(
+        &funding_tx_b,
+        &prepared.unsigned_fund_b,
+        &prepared.splice_input,
+    );
 
     // Any other trailing data is rejected, not dropped.
     let other_key = PublicKey::from_secret_key(&Secp256k1::new(), &prepared.prior_accept_key);
@@ -3173,13 +3634,36 @@ fn an_offer_funded_from_a_script_ddk_cannot_check_is_refused() {
         secp.sign_ecdsa(&Message::from_digest(sighash.to_byte_array()), &wallet_key),
     );
     let witness = Witness::from_slice(&[signature.to_vec(), witness_script.to_bytes()]);
-    offer_psbt.inputs[index].final_script_witness = Some(witness);
-    let sign = sign_accept(&offer, &accept, &offerer.funding_secret_key, &offer_psbt)
-        .unwrap()
-        .sign;
+    offer_psbt.inputs[index].final_script_witness = Some(witness.clone());
 
-    // The witness may be valid, but DDK cannot tell, so neither verification
-    // nor finalization passes the contract.
+    // The witness may be valid, but DDK cannot tell: the offering party's own
+    // signing refuses it, and so does the accepting party's verification of a
+    // sign message another implementation made with it.
+    assert!(matches!(
+        sign_accept(&offer, &accept, &offerer.funding_secret_key, &offer_psbt),
+        Err(ContractError::UnverifiableFundingWitness { input_serial_id: 1 })
+    ));
+    let transactions = create_dlc_transactions(&offer, &accept).unwrap();
+    let sign = SignDlc {
+        protocol_version: offer.protocol_version,
+        contract_id: advanced::compute_contract_id(&offer, &accept).unwrap(),
+        cet_adaptor_signatures: CetAdaptorSignatures::from(
+            advanced::create_cet_adaptor_signatures(&offer, &accept, &offerer.funding_secret_key)
+                .unwrap()
+                .as_slice(),
+        ),
+        refund_signature: ddk_dlc::util::get_raw_sig_for_tx_input(
+            &secp,
+            &transactions.refund,
+            0,
+            &transactions.funding_witness_script,
+            transactions.get_fund_output().value,
+            &offerer.funding_secret_key,
+        )
+        .unwrap(),
+        funding_signatures: advanced::funding_signatures_from_witnesses(vec![witness]),
+        tlvs: Default::default(),
+    };
     assert!(matches!(
         verify_signed_contract(&offer, &accept, &sign),
         Err(ContractError::UnverifiableFundingWitness { input_serial_id: 1 })
@@ -3239,4 +3723,1119 @@ fn finalize_sign_rejects_a_sign_message_with_a_bad_funding_witness() {
         finalize_sign(&offer, &accept, &sign, &accept_psbt),
         Err(ContractError::InvalidSign(_))
     ));
+}
+
+/// Strips UTXO and script metadata from every input of `psbt`, keeping only
+/// `unsigned_tx` and whatever signatures the signer attached — the minimal
+/// BIP-174 PSBT an air-gapped hardware signer returns over QR.
+fn strip_psbt_metadata(psbt: &mut Psbt) {
+    for input in &mut psbt.inputs {
+        input.non_witness_utxo = None;
+        input.witness_utxo = None;
+        input.redeem_script = None;
+        input.witness_script = None;
+        input.sighash_type = None;
+        input.bip32_derivation.clear();
+    }
+}
+
+/// Signs a P2WPKH or P2SH-P2WPKH funding input as a BIP-174 Signer: leaves a
+/// `partial_sigs` entry (no `final_script_witness`).
+fn sign_wallet_input_partial(
+    secp: &Secp256k1<All>,
+    request: &FundingSigningRequest,
+    input_index: usize,
+    xpriv: &Xpriv,
+    derivation_path: &DerivationPath,
+    sighash_type: EcdsaSighashType,
+    psbt: &mut Psbt,
+) {
+    let secret_key = xpriv
+        .derive_priv(secp, derivation_path)
+        .unwrap()
+        .private_key;
+    let public_key = bitcoin::PublicKey::new(secret_key.public_key(secp));
+    let program = ScriptBuf::new_p2wpkh(&public_key.wpubkey_hash().unwrap());
+    let value = request.psbt.inputs[input_index]
+        .witness_utxo
+        .as_ref()
+        .unwrap()
+        .value;
+    let sighash = SighashCache::new(&request.psbt.unsigned_tx)
+        .p2wpkh_signature_hash(input_index, &program, value, sighash_type)
+        .unwrap();
+    let signature = secp.sign_ecdsa(&Message::from_digest(sighash.to_byte_array()), &secret_key);
+    psbt.inputs[input_index].partial_sigs.insert(
+        public_key,
+        bitcoin::ecdsa::Signature {
+            signature,
+            sighash_type,
+        },
+    );
+}
+
+/// Signs a refund PSBT as a BIP-174 Signer (`partial_sigs` only) and strips
+/// its UTXO/script metadata.
+fn sign_refund_psbt_stripped(
+    secp: &Secp256k1<All>,
+    request: &ContractSigningRequest,
+    funding_secret_key: &SecretKey,
+    sighash_type: EcdsaSighashType,
+) -> Psbt {
+    let mut psbt = request.refund.clone();
+    let (sighash, _) = psbt
+        .sighash_ecdsa(0, &mut SighashCache::new(&psbt.unsigned_tx))
+        .unwrap();
+    let signature = secp.sign_ecdsa(&sighash, funding_secret_key);
+    psbt.inputs[0].partial_sigs.insert(
+        bitcoin::PublicKey::new(request.funding_pubkey),
+        bitcoin::ecdsa::Signature {
+            signature,
+            sighash_type,
+        },
+    );
+    strip_psbt_metadata(&mut psbt);
+    psbt
+}
+
+#[test]
+fn bip174_signer_partial_sigs_and_stripped_psbts_complete_p2wpkh_p2sh_and_splice() {
+    let secp = Secp256k1::new();
+
+    // Dual-funded: offerer spends P2SH-P2WPKH, accepter spends native P2WPKH.
+    // Both signers act as BIP-174 Signers (`partial_sigs` only) and return
+    // stripped PSBTs with UTXO and script metadata removed.
+    let offerer =
+        PartySetup::with_wrapping(&secp, 81, NETWORK, Amount::from_sat(150_000), 10, true);
+    let accepter = PartySetup::new(&secp, 82, NETWORK, Amount::from_sat(150_000), 5);
+    let offer = create_offer(offer_params(
+        &secp,
+        &offerer,
+        enum_contract_info(TOTAL_COLLATERAL),
+        Amount::from_sat(50_000),
+        NETWORK,
+        vec![offerer.funding_input.clone()],
+    ))
+    .unwrap();
+
+    let accept_req = external::accept_request(
+        &offer,
+        accepter.party_params(&secp, vec![accepter.funding_input.clone()]),
+    )
+    .unwrap();
+    let accept_sigs =
+        external_signer::sign_contract(accept_req.contract(), &accepter.funding_secret_key);
+    let mut empty_accept_psbt = accept_req.funding().psbt.clone();
+    strip_psbt_metadata(&mut empty_accept_psbt);
+    let accepted = external::complete_accept(accept_req, accept_sigs, &empty_accept_psbt).unwrap();
+    assert!(accepted.all_splice_inputs_signed());
+
+    let sign_req = external::sign_request(&offer, &accepted.accept).unwrap();
+    let offer_wallet_index = sign_req.funding().wallet_inputs[0].input_index;
+    let mut offer_psbt = sign_req.funding().psbt.clone();
+    sign_wallet_input_partial(
+        &secp,
+        sign_req.funding(),
+        offer_wallet_index,
+        &offerer.xpriv,
+        &offerer.derivation_path,
+        EcdsaSighashType::All,
+        &mut offer_psbt,
+    );
+    strip_psbt_metadata(&mut offer_psbt);
+    assert!(offer_psbt.inputs[offer_wallet_index]
+        .final_script_witness
+        .is_none());
+    assert!(offer_psbt.inputs[offer_wallet_index].witness_utxo.is_none());
+    let offer_sigs =
+        external_signer::sign_contract(sign_req.contract(), &offerer.funding_secret_key);
+    let sign = external::complete_sign(sign_req, offer_sigs, &offer_psbt)
+        .unwrap()
+        .sign;
+
+    let finalize_req = external::finalize_request(&offer, &accepted.accept, &sign).unwrap();
+    let accept_wallet_index = finalize_req.funding().wallet_inputs[0].input_index;
+    let mut accept_psbt = finalize_req.funding().psbt.clone();
+    sign_wallet_input_partial(
+        &secp,
+        finalize_req.funding(),
+        accept_wallet_index,
+        &accepter.xpriv,
+        &accepter.derivation_path,
+        EcdsaSighashType::All,
+        &mut accept_psbt,
+    );
+    strip_psbt_metadata(&mut accept_psbt);
+    let funding_tx = external::complete_finalize(finalize_req, &accept_psbt).unwrap();
+    assert_funding_transaction_complete(&funding_tx, &offer, &accepted.accept);
+
+    // Spliced contract with stripped hardware PSBTs on both sides.
+    let (splice_contract, splice_input, _) = externally_signed_splice_offer(&secp);
+    let accept_req = external::accept_request(
+        &splice_contract.offer,
+        splice_contract.accept_params.party.clone(),
+    )
+    .unwrap();
+    let mut accept_psbt = accept_req.funding().psbt.clone();
+    external_signer::sign_splice_inputs(
+        accept_req.funding(),
+        &splice_contract.accepter.prior_funding_secret_key.unwrap(),
+        &mut accept_psbt,
+    );
+    strip_psbt_metadata(&mut accept_psbt);
+    let accept_sigs = splice_contract
+        .accepter
+        .sign_contract(accept_req.contract());
+    let accepted = external::complete_accept(accept_req, accept_sigs, &accept_psbt).unwrap();
+    assert!(accepted.all_splice_inputs_signed());
+
+    let sign_req = external::sign_request(&splice_contract.offer, &accepted.accept).unwrap();
+    let mut offer_psbt = sign_req.funding().psbt.clone();
+    let wallet_index = sign_req.funding().wallet_inputs[0].input_index;
+    sign_wallet_input_partial(
+        &secp,
+        sign_req.funding(),
+        wallet_index,
+        &splice_contract.offerer.xpriv,
+        &splice_contract.offerer.derivation_path,
+        EcdsaSighashType::All,
+        &mut offer_psbt,
+    );
+    external_signer::sign_splice_inputs(
+        sign_req.funding(),
+        &splice_contract.offerer.prior_funding_secret_key.unwrap(),
+        &mut offer_psbt,
+    );
+    strip_psbt_metadata(&mut offer_psbt);
+    let offer_sigs = splice_contract.offerer.sign_contract(sign_req.contract());
+    let sign = external::complete_sign(sign_req, offer_sigs, &offer_psbt)
+        .unwrap()
+        .sign;
+
+    let finalize_req =
+        external::finalize_request(&splice_contract.offer, &accepted.accept, &sign).unwrap();
+    let funding_tx = external::complete_finalize(finalize_req, &accepted.funding_psbt).unwrap();
+    assert_splice_input_signed(&funding_tx, &accepted.transactions.fund, &splice_input);
+}
+
+#[test]
+fn bip174_signer_tap_key_sig_on_stripped_psbt_completes_and_rejects_bad_sighash() {
+    use bitcoin::key::TweakedKeypair;
+    use bitcoin::sighash::{Prevouts, TapSighashType};
+    use bitcoin::taproot::Signature as TaprootSignature;
+
+    let secp = Secp256k1::new();
+    let taproot_secret = SecretKey::from_slice(&[83; 32]).unwrap();
+    let taproot_keypair = Keypair::from_secret_key(&secp, &taproot_secret);
+    let (internal_key, _) = XOnlyPublicKey::from_keypair(&taproot_keypair);
+    let taproot_spk = ScriptBuf::new_p2tr(&secp, internal_key, None);
+    let prev_tx = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn::default()],
+        output: vec![TxOut {
+            value: Amount::from_sat(150_000),
+            script_pubkey: taproot_spk.clone(),
+        }],
+    };
+    let taproot_input =
+        funding_input(&prev_tx, 0, Some(1), Sequence::MAX.0, 108, ScriptBuf::new()).unwrap();
+
+    let offerer = PartySetup::new(&secp, 84, NETWORK, Amount::from_sat(150_000), 1);
+    let accepter = PartySetup::new(&secp, 85, NETWORK, Amount::from_sat(150_000), 2);
+    let offer = create_offer(offer_params(
+        &secp,
+        &offerer,
+        enum_contract_info(TOTAL_COLLATERAL),
+        TOTAL_COLLATERAL,
+        NETWORK,
+        vec![taproot_input],
+    ))
+    .unwrap();
+
+    let accept_req =
+        external::accept_request(&offer, accepter.party_params(&secp, vec![])).unwrap();
+    let accept_sigs =
+        external_signer::sign_contract(accept_req.contract(), &accepter.funding_secret_key);
+    let accept_psbt = accept_req.funding().psbt.clone();
+    let accept = external::complete_accept(accept_req, accept_sigs, &accept_psbt)
+        .unwrap()
+        .accept;
+
+    let tweaked: TweakedKeypair = bitcoin::key::TapTweak::tap_tweak(taproot_keypair, &secp, None);
+
+    let sign_taproot = |sighash_type: TapSighashType| -> Result<_, ContractError> {
+        let sign_req = external::sign_request(&offer, &accept).unwrap();
+        let input_index = sign_req.funding().wallet_inputs[0].input_index;
+        let prevouts = vec![sign_req.funding().wallet_inputs[0].prevout.clone()];
+        let sighash = SighashCache::new(&sign_req.funding().psbt.unsigned_tx)
+            .taproot_key_spend_signature_hash(input_index, &Prevouts::All(&prevouts), sighash_type)
+            .unwrap();
+        let signature = secp.sign_schnorr_no_aux_rand(
+            &Message::from_digest(sighash.to_byte_array()),
+            &tweaked.to_keypair(),
+        );
+        let mut psbt = sign_req.funding().psbt.clone();
+        psbt.inputs[input_index].tap_key_sig = Some(TaprootSignature {
+            signature,
+            sighash_type,
+        });
+        strip_psbt_metadata(&mut psbt);
+        let offer_sigs =
+            external_signer::sign_contract(sign_req.contract(), &offerer.funding_secret_key);
+        external::complete_sign(sign_req, offer_sigs, &psbt)
+    };
+
+    // Both BIP-341 Default (64B) and All (65B) verify and complete.
+    let sign_default = sign_taproot(TapSighashType::Default).unwrap().sign;
+    let finalize_req = external::finalize_request(&offer, &accept, &sign_default).unwrap();
+    let psbt = finalize_req.funding().psbt.clone();
+    external::complete_finalize(finalize_req, &psbt).unwrap();
+
+    sign_taproot(TapSighashType::All).unwrap();
+
+    // Non-ALL Taproot sighash is rejected.
+    assert!(matches!(
+        sign_taproot(TapSighashType::None),
+        Err(ContractError::InvalidSignature(_))
+    ));
+}
+
+#[test]
+fn partial_sigs_with_wrong_key_or_bad_sighash_are_rejected() {
+    let secp = Secp256k1::new();
+    let contract = externally_signed_offer(&secp);
+
+    // Wrong key in `partial_sigs` on an ordinary wallet input.
+    let (accept, request) = sign_request_for(&contract);
+    let wallet_index = request.funding().wallet_inputs[0].input_index;
+    let mut psbt = request.funding().psbt.clone();
+    let wrong_key = SecretKey::from_slice(&[91; 32]).unwrap();
+    let wrong_pubkey = bitcoin::PublicKey::new(wrong_key.public_key(&secp));
+    let sighash = SighashCache::new(&psbt.unsigned_tx)
+        .p2wpkh_signature_hash(
+            wallet_index,
+            &request.funding().wallet_inputs[0].prevout.script_pubkey,
+            request.funding().wallet_inputs[0].prevout.value,
+            EcdsaSighashType::All,
+        )
+        .unwrap();
+    psbt.inputs[wallet_index].partial_sigs.insert(
+        wrong_pubkey,
+        bitcoin::ecdsa::Signature::sighash_all(
+            secp.sign_ecdsa(&Message::from_digest(sighash.to_byte_array()), &wrong_key),
+        ),
+    );
+    strip_psbt_metadata(&mut psbt);
+    let offer_sigs = contract.offerer.sign_contract(request.contract());
+    assert!(matches!(
+        external::complete_sign(request, offer_sigs, &psbt),
+        Err(ContractError::InvalidSignature(_))
+    ));
+
+    // Owner's `partial_sigs` with SIGHASH_NONE is rejected.
+    let request = external::sign_request(&contract.offer, &accept).unwrap();
+    let wallet_index = request.funding().wallet_inputs[0].input_index;
+    let mut psbt = request.funding().psbt.clone();
+    sign_wallet_input_partial(
+        &secp,
+        request.funding(),
+        wallet_index,
+        &contract.offerer.xpriv,
+        &contract.offerer.derivation_path,
+        EcdsaSighashType::None,
+        &mut psbt,
+    );
+    strip_psbt_metadata(&mut psbt);
+    let offer_sigs = contract.offerer.sign_contract(request.contract());
+    assert!(matches!(
+        external::complete_sign(request, offer_sigs, &psbt),
+        Err(ContractError::InvalidSignature(_))
+    ));
+
+    // Wrong key on a splice input at accept time is rejected immediately
+    // rather than treated as an unsigned splice input.
+    let (splice_contract, _, _) = externally_signed_splice_offer(&secp);
+    let accept_req = external::accept_request(
+        &splice_contract.offer,
+        splice_contract.accept_params.party.clone(),
+    )
+    .unwrap();
+    let splice_index = accept_req.funding().splice_inputs[0].input_index;
+    let mut psbt = accept_req.funding().psbt.clone();
+    psbt.inputs[splice_index].partial_sigs.insert(
+        wrong_pubkey,
+        bitcoin::ecdsa::Signature::sighash_all(
+            secp.sign_ecdsa(&Message::from_digest([7u8; 32]), &wrong_key),
+        ),
+    );
+    let accept_sigs = splice_contract
+        .accepter
+        .sign_contract(accept_req.contract());
+    assert!(matches!(
+        external::complete_accept(accept_req, accept_sigs, &psbt),
+        Err(ContractError::InvalidSignature(_))
+    ));
+}
+
+#[test]
+fn contract_signatures_from_refund_psbt_accepts_partial_and_finalized_and_rejects_defects() {
+    let secp = Secp256k1::new();
+    let contract = externally_signed_offer(&secp);
+    let accept_req =
+        external::accept_request(&contract.offer, contract.accept_params.party.clone()).unwrap();
+    let raw_sigs = contract.accepter.sign_contract(accept_req.contract());
+
+    // 1. Stripped BIP-174 Signer refund PSBT (`partial_sigs` only).
+    let refund_psbt = sign_refund_psbt_stripped(
+        &secp,
+        accept_req.contract(),
+        &contract.accepter.funding_secret_key,
+        EcdsaSighashType::All,
+    );
+    let from_partial = ContractSignatures::from_refund_psbt(
+        accept_req.contract(),
+        &refund_psbt,
+        raw_sigs.cet_adaptor_signatures.clone(),
+    )
+    .unwrap();
+    assert_eq!(from_partial.refund_signature, raw_sigs.refund_signature);
+
+    // 2. Finalized 2-of-2 refund PSBT (`[empty, sig1, sig2, witness_script]`).
+    let mut finalized_refund = accept_req.contract().refund.clone();
+    let witness_script = finalized_refund.inputs[0].witness_script.clone().unwrap();
+    let dummy_sig = bitcoin::ecdsa::Signature::sighash_all(secp.sign_ecdsa(
+        &Message::from_digest([42u8; 32]),
+        &SecretKey::from_slice(&[92; 32]).unwrap(),
+    ));
+    finalized_refund.inputs[0].final_script_witness = Some(Witness::from_slice(&[
+        &[][..],
+        &dummy_sig.to_vec(),
+        &raw_sigs.refund_signature.to_vec(),
+        witness_script.as_bytes(),
+    ]));
+    strip_psbt_metadata(&mut finalized_refund);
+    let from_finalized = ContractSignatures::from_refund_psbt(
+        accept_req.contract(),
+        &finalized_refund,
+        raw_sigs.cet_adaptor_signatures.clone(),
+    )
+    .unwrap();
+    assert_eq!(from_finalized.refund_signature, raw_sigs.refund_signature);
+
+    // 3. Mismatched refund transaction is rejected with PsbtMismatch.
+    let mut mutated_refund = refund_psbt.clone();
+    mutated_refund.unsigned_tx.lock_time = LockTime::from_consensus(999_999);
+    assert!(matches!(
+        ContractSignatures::from_refund_psbt(
+            accept_req.contract(),
+            &mutated_refund,
+            raw_sigs.cet_adaptor_signatures.clone(),
+        ),
+        Err(ContractError::PsbtMismatch(_))
+    ));
+
+    // 4. Non-SIGHASH_ALL refund PSBT is rejected with InvalidSignature.
+    let bad_sighash_refund = sign_refund_psbt_stripped(
+        &secp,
+        accept_req.contract(),
+        &contract.accepter.funding_secret_key,
+        EcdsaSighashType::None,
+    );
+    assert!(matches!(
+        ContractSignatures::from_refund_psbt(
+            accept_req.contract(),
+            &bad_sighash_refund,
+            raw_sigs.cet_adaptor_signatures.clone(),
+        ),
+        Err(ContractError::InvalidSignature(_))
+    ));
+
+    // 5. Unsigned refund PSBT is rejected with InvalidSignature.
+    assert!(matches!(
+        ContractSignatures::from_refund_psbt(
+            accept_req.contract(),
+            &accept_req.contract().refund,
+            raw_sigs.cet_adaptor_signatures.clone(),
+        ),
+        Err(ContractError::InvalidSignature(_))
+    ));
+
+    // 6. Finalized 2-of-2 witness with wrong witness script is rejected.
+    let mut wrong_script_refund = accept_req.contract().refund.clone();
+    wrong_script_refund.inputs[0].final_script_witness = Some(Witness::from_slice(&[
+        &[][..],
+        &dummy_sig.to_vec(),
+        &raw_sigs.refund_signature.to_vec(),
+        &[0x51],
+    ]));
+    assert!(matches!(
+        ContractSignatures::from_refund_psbt(
+            accept_req.contract(),
+            &wrong_script_refund,
+            raw_sigs.cet_adaptor_signatures.clone(),
+        ),
+        Err(ContractError::InvalidSignature(_))
+    ));
+
+    // 7. Finalized 2-of-2 witness with right script but no signature by the
+    //    requested funding key is rejected.
+    let mut foreign_sigs_refund = accept_req.contract().refund.clone();
+    foreign_sigs_refund.inputs[0].final_script_witness = Some(Witness::from_slice(&[
+        &[][..],
+        &dummy_sig.to_vec(),
+        &dummy_sig.to_vec(),
+        witness_script.as_bytes(),
+    ]));
+    assert!(matches!(
+        ContractSignatures::from_refund_psbt(
+            accept_req.contract(),
+            &foreign_sigs_refund,
+            raw_sigs.cet_adaptor_signatures.clone(),
+        ),
+        Err(ContractError::InvalidSignature(_))
+    ));
+
+    // 8. Full accept completion succeeds with `from_refund_psbt`.
+    let funding_psbt = accept_req.funding().psbt.clone();
+    external::complete_accept(accept_req, from_partial, &funding_psbt).unwrap();
+}
+
+#[test]
+fn accept_result_reports_missing_splice_inputs_when_deferred() {
+    let secp = Secp256k1::new();
+    let (contract, splice_input, _) = externally_signed_splice_offer(&secp);
+    let request =
+        external::accept_request(&contract.offer, contract.accept_params.party.clone()).unwrap();
+    let signatures = contract.accepter.sign_contract(request.contract());
+    let unsigned_psbt = request.funding().psbt.clone();
+    let accepted = external::complete_accept(request, signatures, &unsigned_psbt).unwrap();
+    assert!(!accepted.all_splice_inputs_signed());
+    assert_eq!(
+        accepted.missing_splice_inputs(),
+        &[splice_input.input_serial_id]
+    );
+}
+
+#[test]
+fn funding_signing_request_exposes_own_wallet_inputs_in_input_order() {
+    let secp = Secp256k1::new();
+
+    // Offer has a splice input (serial 900) and a wallet input (serial 10);
+    // accept has no wallet inputs.
+    let (splice_contract, splice_input, _) = externally_signed_splice_offer(&secp);
+    let accept_req = external::accept_request(
+        &splice_contract.offer,
+        splice_contract.accept_params.party.clone(),
+    )
+    .unwrap();
+    assert!(accept_req.funding().wallet_inputs.is_empty());
+    assert_eq!(accept_req.funding().splice_inputs.len(), 1);
+    assert_eq!(
+        accept_req.funding().splice_inputs[0].input_serial_id,
+        splice_input.input_serial_id
+    );
+
+    let (accept, sign_req) = sign_request_for(&splice_contract);
+    assert_eq!(sign_req.funding().wallet_inputs.len(), 1);
+    assert_eq!(sign_req.funding().splice_inputs.len(), 1);
+    let wallet_input = &sign_req.funding().wallet_inputs[0];
+    let splice_to_sign = &sign_req.funding().splice_inputs[0];
+    assert_eq!(wallet_input.input_serial_id, 10);
+    assert_eq!(wallet_input.input_index, 0);
+    assert_eq!(splice_to_sign.input_serial_id, 900);
+    assert_eq!(splice_to_sign.input_index, 1);
+    assert_eq!(
+        wallet_input.prevout,
+        sign_req.funding().psbt.inputs[wallet_input.input_index]
+            .witness_utxo
+            .clone()
+            .unwrap()
+    );
+
+    // Dual-funded: each side sees only its own wallet inputs, sorted by index.
+    let dual = externally_signed_offer(&secp);
+    let (dual_accept, dual_sign_req) = sign_request_for(&dual);
+    assert_eq!(dual_sign_req.funding().wallet_inputs.len(), 1);
+    assert_eq!(
+        dual_sign_req.funding().wallet_inputs[0].input_serial_id,
+        dual.offer.funding_inputs[0].input_serial_id
+    );
+    let offer_sigs = dual.offerer.sign_contract(dual_sign_req.contract());
+    let offer_psbt = dual.offerer.sign_funding(dual_sign_req.funding());
+    let dual_sign = external::complete_sign(dual_sign_req, offer_sigs, &offer_psbt)
+        .unwrap()
+        .sign;
+    let finalize_req = external::finalize_request(&dual.offer, &dual_accept, &dual_sign).unwrap();
+    assert_eq!(finalize_req.funding().wallet_inputs.len(), 1);
+    assert_eq!(
+        finalize_req.funding().wallet_inputs[0].input_serial_id,
+        dual_accept.funding_inputs[0].input_serial_id
+    );
+
+    // Multiple wallet inputs added out of serial-id order are returned in
+    // funding-transaction `input_index` order.
+    let offerer_a = PartySetup::new(&secp, 93, NETWORK, Amount::from_sat(100_000), 50);
+    let offerer_b = PartySetup::new(&secp, 94, NETWORK, Amount::from_sat(100_000), 15);
+    let accepter_multi = PartySetup::new(&secp, 95, NETWORK, Amount::from_sat(150_000), 30);
+    let multi_offer = create_offer(offer_params(
+        &secp,
+        &offerer_a,
+        enum_contract_info(TOTAL_COLLATERAL),
+        Amount::from_sat(50_000),
+        NETWORK,
+        // Higher serial id first in the offer message.
+        vec![
+            offerer_a.funding_input.clone(),
+            offerer_b.funding_input.clone(),
+        ],
+    ))
+    .unwrap();
+    let multi_accept_req = external::accept_request(
+        &multi_offer,
+        accepter_multi.party_params(&secp, vec![accepter_multi.funding_input.clone()]),
+    )
+    .unwrap();
+    let multi_accept_sigs = external_signer::sign_contract(
+        multi_accept_req.contract(),
+        &accepter_multi.funding_secret_key,
+    );
+    let multi_accept_psbt = multi_accept_req.funding().psbt.clone();
+    let multi_accept =
+        external::complete_accept(multi_accept_req, multi_accept_sigs, &multi_accept_psbt)
+            .unwrap()
+            .accept;
+    let multi_sign_req = external::sign_request(&multi_offer, &multi_accept).unwrap();
+    let offer_wallets = &multi_sign_req.funding().wallet_inputs;
+    assert_eq!(offer_wallets.len(), 2);
+    // Serial ids across both parties are 15 (offer), 30 (accept), 50 (offer),
+    // so the offering party's wallet inputs sit at tx indices 0 and 2.
+    assert_eq!(offer_wallets[0].input_serial_id, 15);
+    assert_eq!(offer_wallets[0].input_index, 0);
+    assert_eq!(offer_wallets[1].input_serial_id, 50);
+    assert_eq!(offer_wallets[1].input_index, 2);
+    for wallet in offer_wallets {
+        assert_eq!(
+            wallet.prevout,
+            multi_sign_req.funding().psbt.inputs[wallet.input_index]
+                .witness_utxo
+                .clone()
+                .unwrap()
+        );
+    }
+    let _ = accept;
+}
+
+#[test]
+fn accept_request_is_policy_free_and_allows_per_outcome_enum_nonces() {
+    let secp = Secp256k1::new();
+    let offerer = PartySetup::new(&secp, 86, NETWORK, Amount::from_sat(150_000), 1);
+    let accepter = PartySetup::new(&secp, 87, NETWORK, Amount::from_sat(150_000), 2);
+
+    // Build an enum oracle announcement with one nonce per outcome (the
+    // Magnolia convention), which standard `OracleEvent::validate` rejects.
+    let oracle_kp = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[55; 32]).unwrap());
+    let nonce_1_sk = SecretKey::from_slice(&[56; 32]).unwrap();
+    let nonce_2_sk = SecretKey::from_slice(&[57; 32]).unwrap();
+    let nonce_1 = Keypair::from_secret_key(&secp, &nonce_1_sk)
+        .x_only_public_key()
+        .0;
+    let nonce_2 = Keypair::from_secret_key(&secp, &nonce_2_sk)
+        .x_only_public_key()
+        .0;
+    let event = OracleEvent {
+        oracle_nonces: vec![nonce_1, nonce_2],
+        event_maturity_epoch: 1_800_000_000,
+        event_descriptor: EventDescriptor::EnumEvent(EnumEventDescriptor {
+            outcomes: vec!["repaid".to_string(), "liquidated".to_string()],
+        }),
+        event_id: "magnolia-multi-nonce".to_string(),
+    };
+    let announcement = OracleAnnouncement {
+        announcement_signature: secp
+            .sign_schnorr_no_aux_rand(&tagged_announcement_msg(&event), &oracle_kp),
+        oracle_public_key: oracle_kp.x_only_public_key().0,
+        oracle_event: event,
+    };
+    let contract_info = ContractInfo::SingleContractInfo(SingleContractInfo {
+        total_collateral: TOTAL_COLLATERAL,
+        contract_info: ContractInfoInner {
+            contract_descriptor: ContractDescriptor::EnumeratedContractDescriptor(
+                EnumeratedContractDescriptor {
+                    payouts: vec![
+                        ContractOutcome {
+                            outcome: "repaid".to_string(),
+                            offer_payout: TOTAL_COLLATERAL,
+                        },
+                        ContractOutcome {
+                            outcome: "liquidated".to_string(),
+                            offer_payout: Amount::ZERO,
+                        },
+                    ],
+                },
+            ),
+            oracle_info: OracleInfo::Single(SingleOracleInfo {
+                oracle_announcement: announcement,
+            }),
+        },
+    });
+
+    // Zero CET locktime beside a unix-timestamp refund locktime, and a refund
+    // locktime far outside typical timeout intervals — all valid without a
+    // policy, while `validate_offer` rejects the per-outcome nonces.
+    let offer = create_offer(CreateOfferParams {
+        chain_hash: chain_hash_from_network(NETWORK),
+        temporary_contract_id: None,
+        contract_info: contract_info.clone(),
+        offer_collateral: TOTAL_COLLATERAL,
+        party: offerer.party_params(&secp, vec![offerer.funding_input.clone()]),
+        fund_output_serial_id: None,
+        fee_rate_per_vb: 2,
+        cet_locktime: Some(0),
+        refund_locktime: 1_800_000_000 + 14 * 24 * 60 * 60,
+        contract_flags: 0,
+    })
+    .unwrap();
+    assert!(validate_offer(&offer, MIN_TIMEOUT, MAX_TIMEOUT, 1_799_000_000).is_err());
+
+    // Complete the full lifecycle and verify enum CET adaptor points bind to
+    // `oracle_nonces[0]` for every outcome (and NOT `oracle_nonces[1]`).
+    let accept_req =
+        external::accept_request(&offer, accepter.party_params(&secp, vec![])).unwrap();
+    let accept_sigs =
+        external_signer::sign_contract(accept_req.contract(), &accepter.funding_secret_key);
+    let accept_psbt = accept_req.funding().psbt.clone();
+    let accepted = external::complete_accept(accept_req, accept_sigs, &accept_psbt).unwrap();
+
+    let sign_req = external::sign_request(&offer, &accepted.accept).unwrap();
+    let offer_sigs =
+        external_signer::sign_contract(sign_req.contract(), &offerer.funding_secret_key);
+    let mut offer_psbt = sign_req.funding().psbt.clone();
+    let offer_wallet_index = sign_req.funding().wallet_inputs[0].input_index;
+    sign_wallet_input_partial(
+        &secp,
+        sign_req.funding(),
+        offer_wallet_index,
+        &offerer.xpriv,
+        &offerer.derivation_path,
+        EcdsaSighashType::All,
+        &mut offer_psbt,
+    );
+    let sign = external::complete_sign(sign_req, offer_sigs, &offer_psbt)
+        .unwrap()
+        .sign;
+
+    let finalize_req = external::finalize_request(&offer, &accepted.accept, &sign).unwrap();
+    let finalize_psbt = finalize_req.funding().psbt.clone();
+    let funding_tx = external::complete_finalize(finalize_req, &finalize_psbt).unwrap();
+
+    let attest_with = |outcome: &str, nonce_sk: &SecretKey| OracleAttestation {
+        event_id: "magnolia-multi-nonce".to_string(),
+        oracle_public_key: oracle_kp.x_only_public_key().0,
+        signatures: vec![ddk_dlc::secp_utils::schnorrsig_sign_with_nonce(
+            &secp,
+            &tagged_attestation_msg(outcome),
+            &oracle_kp,
+            &nonce_sk.secret_bytes(),
+        )],
+        outcomes: vec![outcome.to_string()],
+    };
+
+    for outcome in ["repaid", "liquidated"] {
+        let cet = sign_cet(
+            &offer,
+            &accepted.accept,
+            &sign,
+            &accepter.funding_secret_key,
+            &[(0, attest_with(outcome, &nonce_1_sk))],
+        )
+        .unwrap();
+        assert_spends_funding_output(&cet, &offer, &accepted.accept, &funding_tx);
+    }
+    assert!(sign_cet(
+        &offer,
+        &accepted.accept,
+        &sign,
+        &accepter.funding_secret_key,
+        &[(0, attest_with("liquidated", &nonce_2_sk))],
+    )
+    .is_err());
+
+    // `create_offer` enforces the same structural rules: mixed locktime units
+    // and colliding `change_serial_id == fund_output_serial_id` are rejected.
+    assert!(matches!(
+        create_offer(CreateOfferParams {
+            chain_hash: chain_hash_from_network(NETWORK),
+            temporary_contract_id: None,
+            contract_info: contract_info.clone(),
+            offer_collateral: TOTAL_COLLATERAL,
+            party: offerer.party_params(&secp, vec![offerer.funding_input.clone()]),
+            fund_output_serial_id: None,
+            fee_rate_per_vb: 2,
+            cet_locktime: Some(100),
+            refund_locktime: 1_800_000_000 + 14 * 24 * 60 * 60,
+            contract_flags: 0,
+        }),
+        Err(ContractError::InvalidOffer(_))
+    ));
+    let mut colliding_offerer_party =
+        offerer.party_params(&secp, vec![offerer.funding_input.clone()]);
+    colliding_offerer_party.change_serial_id = Some(777);
+    assert!(matches!(
+        create_offer(CreateOfferParams {
+            chain_hash: chain_hash_from_network(NETWORK),
+            temporary_contract_id: None,
+            contract_info,
+            offer_collateral: TOTAL_COLLATERAL,
+            party: colliding_offerer_party,
+            fund_output_serial_id: Some(777),
+            fee_rate_per_vb: 2,
+            cet_locktime: Some(0),
+            refund_locktime: 1_800_000_000 + 14 * 24 * 60 * 60,
+            contract_flags: 0,
+        }),
+        Err(ContractError::InvalidOffer(_))
+    ));
+
+    // Structural defects are rejected symmetrically by `accept_request`,
+    // `validate_offer`, `accept_offer`, and `sign_request`.
+    // Build a standard 1-nonce offer with unix-timestamp locktimes that passes
+    // `validate_offer`, then mutate only the structural field under test.
+    let standard_event = OracleEvent {
+        oracle_nonces: vec![nonce_1],
+        event_maturity_epoch: 1_800_000_000,
+        event_descriptor: EventDescriptor::EnumEvent(EnumEventDescriptor {
+            outcomes: vec!["repaid".to_string(), "liquidated".to_string()],
+        }),
+        event_id: "standard-enum".to_string(),
+    };
+    let standard_announcement = OracleAnnouncement {
+        announcement_signature: secp
+            .sign_schnorr_no_aux_rand(&tagged_announcement_msg(&standard_event), &oracle_kp),
+        oracle_public_key: oracle_kp.x_only_public_key().0,
+        oracle_event: standard_event,
+    };
+    let standard_contract_info = ContractInfo::SingleContractInfo(SingleContractInfo {
+        total_collateral: TOTAL_COLLATERAL,
+        contract_info: ContractInfoInner {
+            contract_descriptor: ContractDescriptor::EnumeratedContractDescriptor(
+                EnumeratedContractDescriptor {
+                    payouts: vec![
+                        ContractOutcome {
+                            outcome: "repaid".to_string(),
+                            offer_payout: TOTAL_COLLATERAL,
+                        },
+                        ContractOutcome {
+                            outcome: "liquidated".to_string(),
+                            offer_payout: Amount::ZERO,
+                        },
+                    ],
+                },
+            ),
+            oracle_info: OracleInfo::Single(SingleOracleInfo {
+                oracle_announcement: standard_announcement,
+            }),
+        },
+    });
+    let standard_offer = create_offer(CreateOfferParams {
+        chain_hash: chain_hash_from_network(NETWORK),
+        temporary_contract_id: None,
+        contract_info: standard_contract_info,
+        offer_collateral: TOTAL_COLLATERAL,
+        party: offerer.party_params(&secp, vec![offerer.funding_input.clone()]),
+        fund_output_serial_id: None,
+        fee_rate_per_vb: 2,
+        cet_locktime: Some(0),
+        refund_locktime: 1_800_000_000 + 250,
+        contract_flags: 0,
+    })
+    .unwrap();
+    let standard_now = 1_799_000_000;
+    assert!(validate_offer(&standard_offer, MIN_TIMEOUT, MAX_TIMEOUT, standard_now).is_ok());
+
+    let mut mixed_units = standard_offer.clone();
+    mixed_units.cet_locktime = 100; // block height beside unix-timestamp refund
+    assert!(matches!(
+        external::accept_request(&mixed_units, accepter.party_params(&secp, vec![])),
+        Err(ContractError::InvalidOffer(_))
+    ));
+    assert!(matches!(
+        validate_offer(&mixed_units, MIN_TIMEOUT, MAX_TIMEOUT, standard_now),
+        Err(ContractError::InvalidOffer(_))
+    ));
+    assert!(matches!(
+        accept_offer(
+            &mixed_units,
+            AcceptOfferParams {
+                party: accepter.party_params(&secp, vec![]),
+                min_timeout_interval: MIN_TIMEOUT,
+                max_timeout_interval: MAX_TIMEOUT,
+                now_unix: standard_now,
+            },
+            &accepter.funding_secret_key,
+        ),
+        Err(ContractError::InvalidOffer(_))
+    ));
+
+    let mut inverted_locktime = offer.clone();
+    inverted_locktime.cet_locktime = inverted_locktime.refund_locktime;
+    assert!(matches!(
+        external::accept_request(&inverted_locktime, accepter.party_params(&secp, vec![])),
+        Err(ContractError::InvalidOffer(_))
+    ));
+
+    let mut cet_after_maturity = offer.clone();
+    cet_after_maturity.cet_locktime = 1_800_000_001;
+    assert!(matches!(
+        external::accept_request(&cet_after_maturity, accepter.party_params(&secp, vec![])),
+        Err(ContractError::InvalidOffer(_))
+    ));
+
+    let mut colliding_offer_serial = standard_offer.clone();
+    colliding_offer_serial.change_serial_id = colliding_offer_serial.fund_output_serial_id;
+    assert!(matches!(
+        external::accept_request(
+            &colliding_offer_serial,
+            accepter.party_params(&secp, vec![])
+        ),
+        Err(ContractError::InvalidOffer(_))
+    ));
+    assert!(matches!(
+        validate_offer(
+            &colliding_offer_serial,
+            MIN_TIMEOUT,
+            MAX_TIMEOUT,
+            standard_now
+        ),
+        Err(ContractError::InvalidOffer(_))
+    ));
+
+    let mut colliding_accept_party = accepter.party_params(&secp, vec![]);
+    colliding_accept_party.change_serial_id = Some(offer.fund_output_serial_id);
+    assert!(matches!(
+        external::accept_request(&offer, colliding_accept_party),
+        Err(ContractError::InvalidAccept(_))
+    ));
+
+    let mut colliding_wire_accept = accepted.accept.clone();
+    colliding_wire_accept.change_serial_id = offer.fund_output_serial_id;
+    assert!(matches!(
+        external::sign_request(&offer, &colliding_wire_accept),
+        Err(ContractError::InvalidAccept(_))
+    ));
+    // Negotiation rejects the collision, but rebuilding an already-negotiated
+    // contract (for settlement, refund, or splice) still succeeds.
+    create_dlc_transactions(&offer, &colliding_wire_accept).unwrap();
+}
+
+#[test]
+fn complete_accept_verifies_accept_wallet_signatures_and_reports_missing() {
+    let secp = Secp256k1::new();
+    let contract = externally_signed_offer(&secp);
+    let accept_wallet_serial = contract.accept_params.party.funding_inputs[0].input_serial_id;
+
+    // 1. Unsigned wallet input is allowed at accept time and reported via
+    //    `missing_wallet_inputs()` / `all_funding_signed()`.
+    let request =
+        external::accept_request(&contract.offer, contract.accept_params.party.clone()).unwrap();
+    let signatures = contract.accepter.sign_contract(request.contract());
+    let unsigned_psbt = request.funding().psbt.clone();
+    let accepted_unsigned = external::complete_accept(request, signatures, &unsigned_psbt).unwrap();
+    assert!(!accepted_unsigned.all_funding_signed());
+    assert!(accepted_unsigned.all_splice_inputs_signed());
+    assert_eq!(
+        accepted_unsigned.missing_wallet_inputs(),
+        &[accept_wallet_serial]
+    );
+
+    // 2. Garbage `final_script_witness` on an accept-side wallet input is
+    //    rejected immediately at accept time rather than deferred to finalize.
+    let request =
+        external::accept_request(&contract.offer, contract.accept_params.party.clone()).unwrap();
+    let wallet_index = request.funding().wallet_inputs[0].input_index;
+    let signatures = contract.accepter.sign_contract(request.contract());
+    let mut bad_witness_psbt = request.funding().psbt.clone();
+    bad_witness_psbt.inputs[wallet_index].final_script_witness =
+        Some(Witness::from_slice(&[&[0xde, 0xad][..], &[0xbe, 0xef][..]]));
+    assert!(matches!(
+        external::complete_accept(request, signatures, &bad_witness_psbt),
+        Err(ContractError::InvalidSignature(_))
+    ));
+
+    // 3. Non-SIGHASH_ALL `partial_sigs` on an accept-side wallet input is
+    //    rejected immediately at accept time.
+    let request =
+        external::accept_request(&contract.offer, contract.accept_params.party.clone()).unwrap();
+    let wallet_index = request.funding().wallet_inputs[0].input_index;
+    let signatures = contract.accepter.sign_contract(request.contract());
+    let mut bad_partial_psbt = request.funding().psbt.clone();
+    sign_wallet_input_partial(
+        &secp,
+        request.funding(),
+        wallet_index,
+        &contract.accepter.xpriv,
+        &contract.accepter.derivation_path,
+        EcdsaSighashType::None,
+        &mut bad_partial_psbt,
+    );
+    strip_psbt_metadata(&mut bad_partial_psbt);
+    assert!(matches!(
+        external::complete_accept(request, signatures, &bad_partial_psbt),
+        Err(ContractError::InvalidSignature(_))
+    ));
+
+    // 4. Valid stripped `partial_sigs` at accept time verifies immediately,
+    //    reports `all_funding_signed() == true`, preserves UTXO metadata on
+    //    `AcceptResult::funding_psbt` while dropping unverified fields, and
+    //    finalizes directly without signing again.
+    let request =
+        external::accept_request(&contract.offer, contract.accept_params.party.clone()).unwrap();
+    let wallet_index = request.funding().wallet_inputs[0].input_index;
+    let offer_index = 1 - wallet_index;
+    let signatures = contract.accepter.sign_contract(request.contract());
+    let mut signed_accept_psbt = request.funding().psbt.clone();
+    sign_wallet_input_partial(
+        &secp,
+        request.funding(),
+        wallet_index,
+        &contract.accepter.xpriv,
+        &contract.accepter.derivation_path,
+        EcdsaSighashType::All,
+        &mut signed_accept_psbt,
+    );
+    strip_psbt_metadata(&mut signed_accept_psbt);
+    // Attach an unverified bogus witness on the counterparty's input to prove
+    // `complete_accept` only copies verified accept-side signatures onto the
+    // request's PSBT.
+    signed_accept_psbt.inputs[offer_index].final_script_witness =
+        Some(Witness::from_slice(&[&[0xaa][..]]));
+    let accepted_signed =
+        external::complete_accept(request, signatures, &signed_accept_psbt).unwrap();
+    assert!(accepted_signed.all_funding_signed());
+    assert!(accepted_signed.missing_wallet_inputs().is_empty());
+    assert!(accepted_signed.missing_splice_inputs().is_empty());
+    assert!(accepted_signed.funding_psbt.inputs[wallet_index]
+        .witness_utxo
+        .is_some());
+    assert!(accepted_signed.funding_psbt.inputs[offer_index]
+        .witness_utxo
+        .is_some());
+    assert!(accepted_signed.funding_psbt.inputs[offer_index]
+        .final_script_witness
+        .is_none());
+
+    let sign_req = external::sign_request(&contract.offer, &accepted_signed.accept).unwrap();
+    let offer_sigs = contract.offerer.sign_contract(sign_req.contract());
+    let offer_psbt = contract.offerer.sign_funding(sign_req.funding());
+    let sign = external::complete_sign(sign_req, offer_sigs, &offer_psbt)
+        .unwrap()
+        .sign;
+    let finalize_req =
+        external::finalize_request(&contract.offer, &accepted_signed.accept, &sign).unwrap();
+    let funding_tx =
+        external::complete_finalize(finalize_req, &accepted_signed.funding_psbt).unwrap();
+    assert_funding_transaction_complete(&funding_tx, &contract.offer, &accepted_signed.accept);
+}
+
+#[test]
+fn malformed_multi_oracle_offers_return_invalid_offer_without_panicking() {
+    use ddk_messages::oracle_msgs::MultiOracleInfo;
+
+    let secp = Secp256k1::new();
+    let offerer = PartySetup::new(&secp, 96, NETWORK, Amount::from_sat(150_000), 1);
+    let accepter = PartySetup::new(&secp, 97, NETWORK, Amount::from_sat(150_000), 2);
+    let announcement = oracle_announcement(
+        EventDescriptor::EnumEvent(EnumEventDescriptor {
+            outcomes: vec!["up".to_string(), "down".to_string()],
+        }),
+        1,
+    );
+
+    let make_multi_info = |threshold: u16, announcements: Vec<OracleAnnouncement>| {
+        ContractInfo::SingleContractInfo(SingleContractInfo {
+            total_collateral: TOTAL_COLLATERAL,
+            contract_info: ContractInfoInner {
+                contract_descriptor: ContractDescriptor::EnumeratedContractDescriptor(
+                    EnumeratedContractDescriptor {
+                        payouts: vec![
+                            ContractOutcome {
+                                outcome: "up".to_string(),
+                                offer_payout: TOTAL_COLLATERAL,
+                            },
+                            ContractOutcome {
+                                outcome: "down".to_string(),
+                                offer_payout: Amount::ZERO,
+                            },
+                        ],
+                    },
+                ),
+                oracle_info: OracleInfo::Multi(MultiOracleInfo {
+                    threshold,
+                    oracle_announcements: announcements,
+                    oracle_params: None,
+                }),
+            },
+        })
+    };
+
+    let base_offer = create_offer(offer_params(
+        &secp,
+        &offerer,
+        enum_contract_info(TOTAL_COLLATERAL),
+        TOTAL_COLLATERAL,
+        NETWORK,
+        vec![offerer.funding_input.clone()],
+    ))
+    .unwrap();
+
+    for (label, contract_info) in [
+        ("empty announcements", make_multi_info(1, vec![])),
+        (
+            "threshold zero",
+            make_multi_info(0, vec![announcement.clone()]),
+        ),
+        (
+            "threshold exceeds announcements",
+            make_multi_info(2, vec![announcement]),
+        ),
+    ] {
+        assert!(
+            matches!(
+                create_offer(offer_params(
+                    &secp,
+                    &offerer,
+                    contract_info.clone(),
+                    TOTAL_COLLATERAL,
+                    NETWORK,
+                    vec![offerer.funding_input.clone()],
+                )),
+                Err(ContractError::InvalidOffer(_))
+            ),
+            "create_offer should reject {label}"
+        );
+
+        let mut mutated = base_offer.clone();
+        mutated.contract_info = contract_info;
+        assert!(
+            matches!(
+                validate_offer(&mutated, MIN_TIMEOUT, MAX_TIMEOUT, NOW_UNIX),
+                Err(ContractError::InvalidOffer(_))
+            ),
+            "validate_offer should reject {label}"
+        );
+        assert!(
+            matches!(
+                external::accept_request(&mutated, accepter.party_params(&secp, vec![])),
+                Err(ContractError::InvalidOffer(_))
+            ),
+            "accept_request should reject {label}"
+        );
+        assert!(
+            matches!(
+                advanced::cet_adaptor_points(&mutated),
+                Err(ContractError::InvalidOffer(_))
+            ),
+            "cet_adaptor_points should reject {label}"
+        );
+    }
 }

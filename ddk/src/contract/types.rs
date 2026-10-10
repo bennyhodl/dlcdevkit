@@ -1,5 +1,6 @@
 //! Parameter and result types for the stateless contract API.
 
+use bitcoin::constants::ChainHash;
 use bitcoin::key::rand::{thread_rng, Rng};
 use bitcoin::psbt::Psbt;
 use bitcoin::{Amount, Network, ScriptBuf, Transaction};
@@ -94,16 +95,64 @@ pub struct AcceptOfferParams {
 /// This is an operation result, not persisted contract state. The accept
 /// message is the authoritative artifact; the transactions and PSBT can be
 /// deterministically rebuilt from the offer and accept messages at any time.
+#[non_exhaustive]
 pub struct AcceptResult {
     /// The accept message to send to the offering party.
     pub accept: AcceptDlc,
     /// The unsigned funding, CET, and refund transactions.
     pub transactions: DlcTransactions,
     /// The funding PSBT ready to be signed by either party's funding source.
+    ///
+    /// It carries whatever funding the accepting party's signer signed at
+    /// accept (see [`external::AcceptRequest::funding`](super::external::AcceptRequest::funding)),
+    /// verified (both wallet inputs and splice halves), so the accepting party
+    /// can keep it and finalize from it.
     pub funding_psbt: Psbt,
+    /// Serial ids of accept-side wallet inputs left unsigned in the funding
+    /// PSBT at accept time.
+    pub(crate) missing_wallet_inputs: Vec<u64>,
+    /// Serial ids of offer splice inputs whose accept-side half was not present
+    /// in the funding PSBT at accept time.
+    pub(crate) missing_splice_inputs: Vec<u64>,
+}
+
+impl AcceptResult {
+    /// Serial ids of accept-side wallet inputs that still need to be signed
+    /// before finalization, in funding-transaction input order.
+    ///
+    /// Empty when the accepting party contributes no wallet inputs or the
+    /// signer signed every accept-side wallet input at accept time.
+    pub fn missing_wallet_inputs(&self) -> &[u64] {
+        &self.missing_wallet_inputs
+    }
+
+    /// Serial ids of splice inputs that still need the accepting party's half
+    /// signature before finalization, in funding-transaction input order.
+    ///
+    /// Empty when the contract has no splice inputs or the signer signed every
+    /// splice half at accept time.
+    pub fn missing_splice_inputs(&self) -> &[u64] {
+        &self.missing_splice_inputs
+    }
+
+    /// Returns `true` when every splice input in the offer has a verified
+    /// accept-side half signature in [`funding_psbt`](Self::funding_psbt)
+    /// (always `true` for non-splice contracts).
+    pub fn all_splice_inputs_signed(&self) -> bool {
+        self.missing_splice_inputs.is_empty()
+    }
+
+    /// Returns `true` when every accept-side wallet input and every splice
+    /// half has a verified signature in [`funding_psbt`](Self::funding_psbt),
+    /// so [`funding_psbt`](Self::funding_psbt) can finalize the contract
+    /// without asking the signer again.
+    pub fn all_funding_signed(&self) -> bool {
+        self.missing_wallet_inputs.is_empty() && self.missing_splice_inputs.is_empty()
+    }
 }
 
 /// The result of [`sign_accept`](super::sign_accept).
+#[non_exhaustive]
 pub struct SignResult {
     /// The sign message to send to the accepting party.
     pub sign: SignDlc,
@@ -154,7 +203,9 @@ pub struct DlcInputSigningKey {
 ///
 /// A random serial id is generated when `input_serial_id` is `None`. For
 /// P2SH-wrapped SegWit inputs, `redeem_script` must contain the witness
-/// program; for native SegWit inputs it must be empty.
+/// program; for native SegWit inputs it must be empty. For P2WPKH inputs,
+/// use `108` (`ddk_dlc::P2WPKH_WITNESS_SIZE`) for `max_witness_len` so signers
+/// that do not grind low-R ECDSA signatures never exceed the declared bound.
 pub fn funding_input(
     previous_transaction: &Transaction,
     vout: u32,
@@ -202,15 +253,13 @@ pub fn chain_hash_from_network(network: Network) -> [u8; 32] {
     ddk_manager::contract::chain_hash_from_network(network)
 }
 
-pub(crate) fn network_from_chain_hash(chain_hash: [u8; 32]) -> Option<Network> {
-    [
-        Network::Bitcoin,
-        Network::Testnet,
-        Network::Signet,
-        Network::Regtest,
-    ]
-    .into_iter()
-    .find(|network| chain_hash_from_network(*network) == chain_hash)
+/// Returns the network an offer's `chain_hash` names, the inverse of
+/// [`chain_hash_from_network`], or `None` for a chain no [`Network`] is.
+///
+/// A signer checks it before signing, so that keys for one network never sign
+/// a contract on another.
+pub fn network_from_chain_hash(chain_hash: [u8; 32]) -> Option<Network> {
+    Network::from_chain_hash(ChainHash::from(chain_hash))
 }
 
 pub(crate) fn random_serial_id() -> u64 {
