@@ -1,11 +1,14 @@
 //! Offer acceptance and transaction reconstruction.
 
-use ddk_dlc::secp256k1_zkp::SecretKey;
+use ddk_dlc::secp256k1_zkp::{PublicKey, Secp256k1, SecretKey};
 use ddk_dlc::DlcTransactions;
 use ddk_messages::{AcceptDlc, OfferDlc, SignDlc};
 
-use super::context::{context_from_messages, signed_context};
-use super::create::validate_offer;
+use super::context::{
+    cet_adaptor_points, context_from_messages, signed_context, verify_contract_signatures,
+    ContractContext,
+};
+use super::create::{validate_offer, validate_offer_structure};
 use super::error::ContractError;
 use super::external::{accept_request, complete_accept, sign_contract};
 use super::types::{AcceptOfferParams, AcceptResult};
@@ -42,6 +45,44 @@ pub fn accept_offer(
     )?;
     let funding_psbt = request.funding().psbt.clone();
     complete_accept(request, signatures, &funding_psbt)
+}
+
+/// Validates an accept message against its offer, without any policy.
+///
+/// Runs [`validate_offer_structure`] on the offer, then the accept's protocol
+/// rules ([`AcceptDlc::validate_terms`]), then rebuilds the contract
+/// transactions, which checks that the collateral adds up to the total and
+/// that the funding inputs pay for it, and verifies the accepting party's
+/// refund and CET adaptor signatures against them. Accept-side splice inputs
+/// are refused, as everywhere in this API.
+///
+/// No timeout or clock is involved: those judge the offer, and the offering
+/// party applied them when it built it. [`sign_accept`](super::sign_accept)
+/// runs the same checks before it signs.
+pub fn validate_accept(offer: &OfferDlc, accept: &AcceptDlc) -> Result<(), ContractError> {
+    verified_accept_context(offer, accept).map(|_| ())
+}
+
+/// The contract rebuilt from an offer and an accept that pass
+/// [`validate_accept`], with the CET adaptor points both parties sign over.
+pub(crate) fn verified_accept_context(
+    offer: &OfferDlc,
+    accept: &AcceptDlc,
+) -> Result<(ContractContext, Vec<(usize, PublicKey)>), ContractError> {
+    validate_offer_structure(offer)?;
+    let context = context_from_messages(offer, accept)?;
+    let adaptor_points =
+        cet_adaptor_points(&context.execution_infos, offer.get_total_collateral())?;
+    verify_contract_signatures(
+        &Secp256k1::new(),
+        &context.transactions,
+        &adaptor_points,
+        &accept.funding_pubkey,
+        &accept.refund_signature,
+        &Vec::from(&accept.cet_adaptor_signatures),
+        ContractError::InvalidAccept,
+    )?;
+    Ok((context, adaptor_points))
 }
 
 /// Rebuilds the unsigned funding, CET, and refund transactions from wire messages.
