@@ -40,7 +40,6 @@ use bitcoin::{Transaction, Witness};
 use ddk_dlc::secp256k1_zkp::{
     ecdsa::Signature, All, EcdsaAdaptorSignature, PublicKey, Secp256k1, SecretKey,
 };
-use ddk_manager::contract::contract_info::ContractInfo as ExecutionContractInfo;
 use ddk_messages::oracle_msgs::OracleAttestation;
 use ddk_messages::{AcceptDlc, CetAdaptorSignatures, OfferDlc, SignDlc};
 
@@ -72,10 +71,10 @@ use super::types::{CetSettlement, Party};
 /// [`ContractError::InvalidAttestation`] instead of being summed twice. An
 /// attestation must come from the event and the nonces its oracle announced.
 ///
-/// Every oracle announcement of the contract is checked first, so an
-/// announcement that is not signed by its oracle, or an enum announcement with
-/// one nonce per outcome (which is unsupported), is refused up front with
-/// [`ContractError::InvalidOffer`].
+/// Every outcome of an enum event is bound to its announcement's first nonce,
+/// so an oracle that announces one nonce per outcome settles here when it
+/// attests with the first nonce, and its attestation is refused with
+/// [`ContractError::InvalidAttestation`] when it signs with another.
 ///
 /// Returns [`ContractError::NoMatchingOutcome`] when no contract outcome
 /// corresponds to the attested outcomes, which is also what an attestation for
@@ -112,10 +111,9 @@ pub fn sign_cet(
 /// holding the three messages and the attestations can therefore close the
 /// contract: either party without its key, a watchtower, or a server.
 ///
-/// The CET is selected, and the announcements and attestations are validated,
-/// exactly as in [`sign_cet`], which documents `attestations` and the errors.
-/// As there, an enum announcement with one nonce per outcome is unsupported and
-/// refused with [`ContractError::InvalidOffer`]. The returned transaction is the
+/// The CET is selected and the attestations are validated exactly as in
+/// [`sign_cet`], which documents `attestations` and the errors. The returned
+/// transaction is the
 /// one [`sign_cet`] returns for either party, with the same txid, and comes
 /// with its index among the contract's CETs. A decrypted signature that does
 /// not verify is reported against the message that carried it:
@@ -295,7 +293,6 @@ impl<'a> Settlement<'a> {
         selector: Party,
         attestations: &[(usize, OracleAttestation)],
     ) -> Result<AttestedCet, ContractError> {
-        validate_announcements(secp, &self.context.execution_infos)?;
         let selector = self.committed(selector);
         let adaptor_signatures: Vec<EcdsaAdaptorSignature> = selector.adaptor_signatures.into();
         // Verifying the adaptor signatures is also how the adaptor info of
@@ -458,31 +455,6 @@ fn attestation_error(error: ddk_manager::error::Error) -> ContractError {
         }
         other => ContractError::InvalidAttestation(other.to_string()),
     }
-}
-
-/// Checks that every oracle announcement of the contract is signed by its
-/// oracle and describes a well-formed event.
-///
-/// This is where an enum announcement with one nonce per outcome is refused:
-/// [`OracleEvent::validate`](ddk_messages::oracle_msgs::OracleEvent::validate)
-/// requires exactly one nonce for an enum event. Checked before any adaptor
-/// work, so such a contract fails here instead of in the positional nonce check
-/// of each attestation.
-fn validate_announcements(
-    secp: &Secp256k1<All>,
-    execution_infos: &[ExecutionContractInfo],
-) -> Result<(), ContractError> {
-    for info in execution_infos {
-        for (index, announcement) in info.oracle_announcements.iter().enumerate() {
-            announcement.validate(secp).map_err(|e| {
-                ContractError::InvalidOffer(format!(
-                    "announcement of oracle {index} for event {}: {e}",
-                    announcement.oracle_event.event_id
-                ))
-            })?;
-        }
-    }
-    Ok(())
 }
 
 /// Checks each attestation against the announcement of the oracle it claims to

@@ -1796,16 +1796,17 @@ fn settling_from_the_messages_rejects_an_attestation_for_another_event() {
 }
 
 #[test]
-fn settling_from_the_messages_rejects_a_per_outcome_enum_announcement() {
+fn settling_a_per_outcome_enum_announcement_needs_the_first_nonce() {
     let mut contract = FundedContract::new(
         enum_contract_info(TOTAL_COLLATERAL),
         Amount::from_sat(50_000),
     );
 
     // The per-outcome convention: the oracle announces one nonce for each of
-    // "up" and "down", and attests "down" with the second. The event is
-    // re-signed, so only the nonce count is wrong. The funding transaction,
-    // and so the sign message's contract id, does not depend on it.
+    // "up" and "down", and attests "down" with the second. Every outcome's CET
+    // is bound to the first nonce, so that attestation cannot settle. The
+    // funding transaction, and so the sign message's contract id, does not
+    // depend on the nonces.
     let per_outcome = oracle_announcement_by(
         0,
         EventDescriptor::EnumEvent(EnumEventDescriptor {
@@ -1842,12 +1843,10 @@ fn settling_from_the_messages_rejects_a_per_outcome_enum_announcement() {
         &[(0, down)],
     )
     .unwrap_err();
-    match error {
-        ContractError::InvalidOffer(message) => {
-            assert!(message.contains("nonces"), "{message}");
-        }
-        other => panic!("expected an invalid offer error, got {other:?}"),
-    }
+    assert!(
+        matches!(error, ContractError::InvalidAttestation(_)),
+        "expected an invalid attestation error, got {error:?}"
+    );
 }
 
 #[test]

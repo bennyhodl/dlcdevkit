@@ -176,26 +176,26 @@
 //! settle. Both produce the same transaction, with the same txid.
 //!
 //! The CET functions additionally take the oracle attestations, each paired
-//! with the index of its oracle in the contract's announcements. They validate
-//! the contract's announcements, select the matching CET, verify the
-//! attestations against the announcements they claim to come from, verify
-//! every signature taken from the messages, and return the signed transaction;
+//! with the index of its oracle in the contract's announcements. They select
+//! the matching CET, verify the attestations against the announcements they
+//! claim to come from, verify every signature taken from the messages, and
+//! return the signed transaction;
 //! [`settle_cet_from_messages`](crate::contract::settle_cet_from_messages) also
 //! returns the CET's index, as a [`CetSettlement`](crate::contract::CetSettlement).
 //!
-//! Enum announcements must carry exactly one nonce, as the DLC spec requires.
-//! The per-outcome convention, where an oracle announces one nonce per outcome
-//! and signs with that outcome's nonce, is not supported: the CET functions
-//! refuse such an announcement with
-//! [`ContractError::InvalidOffer`](crate::contract::ContractError::InvalidOffer)
-//! before doing any other work.
+//! Every outcome of an enum event is bound to the announcement's first nonce
+//! (`oracle_nonces[0]`), as the DLC spec's single-nonce enum event requires. An
+//! oracle that announces one nonce per outcome (Magnolia's convention) settles
+//! the same way, as long as it attests with the first nonce; an attestation
+//! signed with any other nonce is refused with
+//! [`ContractError::InvalidAttestation`](crate::contract::ContractError::InvalidAttestation).
 //!
 //! ## What settlement verifies
 //!
 //! Settlement verifies what it needs to close, not the whole signed contract.
 //! Every path rebuilds the contract from the messages and checks the sign
-//! message's contract id. A CET path also checks the oracle announcements, the
-//! attestations, one party's full set of CET adaptor signatures (the
+//! message's contract id. A CET path also checks the attestations against the
+//! announcements, one party's full set of CET adaptor signatures (the
 //! counterparty's for a key-based close, the accepting party's for a keyless
 //! one) and every signature it puts on the witness. A refund path checks only
 //! the refund signatures it combines. No path checks the funding witnesses,
