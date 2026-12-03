@@ -149,10 +149,12 @@ pub(crate) fn validate_oracle_info_bounds(
 /// A party that stores or relays offers without accepting them has no timeout
 /// policy to apply. [`validate_offer`] adds the policy.
 pub fn validate_offer_structure(offer: &OfferDlc) -> Result<(), ContractError> {
+    // The terms check the oracle info bounds first, so the announcement
+    // checks never see a malformed oracle info.
+    validate_offer_terms(offer)?;
     offer
         .validate_announcements(&Secp256k1::verification_only())
-        .map_err(|e| ContractError::InvalidOffer(e.to_string()))?;
-    validate_offer_terms(offer)
+        .map_err(|e| ContractError::InvalidOffer(e.to_string()))
 }
 
 /// All of [`validate_offer_structure`] except the oracle announcements.
@@ -161,12 +163,14 @@ pub fn validate_offer_structure(offer: &OfferDlc) -> Result<(), ContractError> {
 /// these, so its callers can apply their own timeout policy and announcement
 /// validation (including non-standard conventions such as extra enum nonces).
 pub(crate) fn validate_offer_terms(offer: &OfferDlc) -> Result<(), ContractError> {
+    // Before anything that assumes an oracle info has an announcement, such
+    // as the closest maturity date the locktime checks read.
+    validate_oracle_info_bounds(&offer.contract_info)?;
     ensure_protocol_version(offer.protocol_version, ContractError::InvalidOffer)?;
     offer
         .validate_terms()
         .map_err(|e| ContractError::InvalidOffer(e.to_string()))?;
     validate_offer_funding_inputs(&offer.funding_inputs)?;
-    validate_oracle_info_bounds(&offer.contract_info)?;
     // A CET record the contract cannot carry is as much a reason to reject the
     // offer as a malformed descriptor, and is checked before any accept exists.
     validate_cet_records(
