@@ -76,6 +76,9 @@ pub(crate) fn verified_accept_context(
     accept: &AcceptDlc,
 ) -> Result<(ContractContext, Vec<(usize, PublicKey)>), ContractError> {
     validate_offer_terms(offer)?;
+    accept
+        .validate_terms(offer)
+        .map_err(|e| ContractError::InvalidAccept(e.to_string()))?;
     let context = context_from_messages(offer, accept)?;
     let adaptor_points =
         cet_adaptor_points(&context.execution_infos, offer.get_total_collateral())?;

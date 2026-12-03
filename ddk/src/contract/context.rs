@@ -70,14 +70,31 @@ fn context_from_messages_with_fee_rule(
     accept: &AcceptDlc,
     fee_rule: FeeRule,
 ) -> Result<ContractContext, ContractError> {
-    // The accept's version must equal the offer's, so checking the offer's
-    // covers both.
+    // Only what rebuilding needs: the two messages belong to one contract. The
+    // accept's negotiation rules (`AcceptDlc::validate_terms`) are checked when
+    // the accept is made and when it is signed, not here, so a contract that
+    // was negotiated under earlier rules still rebuilds for settlement,
+    // refund, or splice.
     ensure_protocol_version(offer.protocol_version, ContractError::InvalidOffer)?;
-    accept
-        .validate_terms(offer)
-        .map_err(|e| ContractError::InvalidAccept(e.to_string()))?;
+    ensure_protocol_version(accept.protocol_version, ContractError::InvalidAccept)?;
+    if offer.protocol_version != accept.protocol_version {
+        return Err(ContractError::InvalidAccept(
+            "offer and accept protocol versions differ".to_string(),
+        ));
+    }
+    if offer.temporary_contract_id != accept.temporary_contract_id {
+        return Err(ContractError::InvalidAccept(
+            "accept message references a different temporary contract id".to_string(),
+        ));
+    }
+    if accept.negotiation_fields.is_some() {
+        return Err(ContractError::InvalidAccept(
+            "negotiation fields are not supported by the stateless API".to_string(),
+        ));
+    }
     validate_offer_funding_inputs(&offer.funding_inputs)?;
     ensure_no_dlc_inputs(&accept.funding_inputs)?;
+    ensure_unique_input_serial_ids(offer, &accept.funding_inputs)?;
 
     let accept_params = dlc_party_params(
         accept.funding_pubkey,
