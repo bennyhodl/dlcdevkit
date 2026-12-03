@@ -88,12 +88,13 @@ use ddk_messages::{
     AcceptDlc, CetAdaptorSignatures, DlcInput, FundingInput, FundingSignatures, OfferDlc, SignDlc,
 };
 
+use super::accept::verified_accept_context;
 use super::context::{
-    apply_funding_signatures, build_context, cet_adaptor_points, context_from_messages,
-    contract_id_from_transactions, dlc_party_params, ensure_funding_key, ensure_no_dlc_inputs,
-    ensure_unique_input_serial_ids, funding_input_index, funding_input_position,
-    funding_prevouts_from_inputs, previous_output, splice_half, verify_contract_signatures,
-    verify_funding_signatures, verify_wallet_funding_witness,
+    apply_funding_signatures, build_context, cet_adaptor_points, contract_id_from_transactions,
+    dlc_party_params, ensure_funding_key, ensure_no_dlc_inputs, ensure_unique_input_serial_ids,
+    funding_input_index, funding_input_position, funding_prevouts_from_inputs, previous_output,
+    splice_half, verify_contract_signatures, verify_funding_signatures,
+    verify_wallet_funding_witness,
 };
 use super::create::{resolve_change_serial_id, validate_offer_terms};
 use super::error::ContractError;
@@ -420,12 +421,8 @@ pub fn accept_request(
     validate_offer_terms(offer)?;
     ensure_no_dlc_inputs(&party.funding_inputs)?;
     ensure_unique_input_serial_ids(offer, &party.funding_inputs)?;
-    let accept_collateral = offer
-        .get_total_collateral()
-        .checked_sub(offer.offer_collateral)
-        .ok_or_else(|| {
-            ContractError::InvalidOffer("offer collateral exceeds total collateral".to_string())
-        })?;
+    // `validate_offer_terms` checked that the offer collateral fits the total.
+    let accept_collateral = offer.get_total_collateral() - offer.offer_collateral;
 
     let payout_serial_id = party.payout_serial_id.unwrap_or_else(random_serial_id);
     let change_serial_id = resolve_change_serial_id(
@@ -592,6 +589,11 @@ pub fn complete_accept(
         negotiation_fields: None,
         tlvs: Default::default(),
     };
+    // The offering party runs the same check, so an accept it would reject is
+    // not sent.
+    accept
+        .validate_terms(&offer)
+        .map_err(|e| ContractError::InvalidAccept(e.to_string()))?;
     Ok(AcceptResult {
         accept,
         transactions,
@@ -604,23 +606,10 @@ pub fn complete_accept(
 /// Verifies an accept message and says what the offering party signs to
 /// answer it.
 pub fn sign_request(offer: &OfferDlc, accept: &AcceptDlc) -> Result<SignRequest, ContractError> {
-    if accept.change_serial_id == offer.fund_output_serial_id {
-        return Err(ContractError::InvalidAccept(
-            "change serial id must differ from fund output serial id".to_string(),
-        ));
-    }
-    let context = context_from_messages(offer, accept)?;
-    let adaptor_points =
-        cet_adaptor_points(&context.execution_infos, offer.get_total_collateral())?;
-    verify_contract_signatures(
-        &Secp256k1::new(),
-        &context.transactions,
-        &adaptor_points,
-        &accept.funding_pubkey,
-        &accept.refund_signature,
-        &Vec::from(&accept.cet_adaptor_signatures),
-        ContractError::InvalidAccept,
-    )?;
+    // The accept is checked as `validate_accept` checks it, apart from the
+    // oracle announcements, on the same rebuilt contract the sign message is
+    // made from.
+    let (context, adaptor_points) = verified_accept_context(offer, accept)?;
     Ok(SignRequest {
         contract: ContractSigningRequest::new(
             &context.transactions,
