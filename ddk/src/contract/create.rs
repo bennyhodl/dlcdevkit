@@ -17,8 +17,11 @@ use super::PROTOCOL_VERSION;
 /// funding *public* key, and funding inputs are signed later through the PSBT
 /// signing layer. Serial ids and the temporary contract id are randomly
 /// generated when omitted from `params`. The built offer must pass
-/// [`validate_offer_structure`], so this party never sends an offer its
-/// counterparty would reject.
+/// [`validate_offer_structure`] apart from the oracle announcement check, so a
+/// malformed offer never leaves this party. The offering party chose its
+/// oracles, so an oracle convention the standard check refuses, such as one
+/// nonce per enum outcome, can still be offered to a counterparty that
+/// supports it.
 pub fn create_offer(params: CreateOfferParams) -> Result<OfferDlc, ContractError> {
     let CreateOfferParams {
         chain_hash,
@@ -66,7 +69,7 @@ pub fn create_offer(params: CreateOfferParams) -> Result<OfferDlc, ContractError
         refund_locktime,
         tlvs: Default::default(),
     };
-    validate_offer_structure(&offer)?;
+    validate_offer_terms(&offer)?;
     Ok(offer)
 }
 
@@ -152,6 +155,12 @@ pub fn validate_offer_structure(offer: &OfferDlc) -> Result<(), ContractError> {
     // The terms check the oracle info bounds first, so the announcement
     // checks never see a malformed oracle info.
     validate_offer_terms(offer)?;
+    validate_announcements(offer)
+}
+
+/// The receiving party's check on oracles it did not choose: every
+/// announcement is signed by its oracle and describes a well-formed event.
+pub(crate) fn validate_announcements(offer: &OfferDlc) -> Result<(), ContractError> {
     offer
         .validate_announcements(&Secp256k1::verification_only())
         .map_err(|e| ContractError::InvalidOffer(e.to_string()))
@@ -159,8 +168,9 @@ pub fn validate_offer_structure(offer: &OfferDlc) -> Result<(), ContractError> {
 
 /// All of [`validate_offer_structure`] except the oracle announcements.
 ///
-/// [`external::accept_request`](super::external::accept_request) runs only
-/// these, so its callers can apply their own timeout policy and announcement
+/// [`create_offer`], [`external::accept_request`](super::external::accept_request)
+/// and [`external::sign_request`](super::external::sign_request) run only
+/// these, so their callers can apply their own timeout policy and announcement
 /// validation (including non-standard conventions such as extra enum nonces).
 pub(crate) fn validate_offer_terms(offer: &OfferDlc) -> Result<(), ContractError> {
     // Before anything that assumes an oracle info has an announcement, such

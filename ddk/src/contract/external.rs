@@ -606,8 +606,9 @@ pub fn complete_accept(
 /// Verifies an accept message and says what the offering party signs to
 /// answer it.
 pub fn sign_request(offer: &OfferDlc, accept: &AcceptDlc) -> Result<SignRequest, ContractError> {
-    // The accept is checked as `validate_accept` checks it, on the same
-    // rebuilt contract the sign message is made from.
+    // The accept is checked as `validate_accept` checks it, apart from the
+    // oracle announcements, on the same rebuilt contract the sign message is
+    // made from.
     let (context, adaptor_points) = verified_accept_context(offer, accept)?;
     Ok(SignRequest {
         contract: ContractSigningRequest::new(

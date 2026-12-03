@@ -733,25 +733,26 @@ fn validate_accept_checks_an_accept_against_its_offer() {
     ));
 }
 
-/// An enum event commits to one nonce. An oracle that commits one per outcome
-/// is refused when the offer is created, as the receiving party would refuse
-/// it, so creation and validation agree.
+/// Whether DDK supports oracles that commit one nonce per enum outcome is
+/// undecided (issue #225, item 7). Until it is, the offering party may build
+/// such an offer, and only the receiving party's announcement check rejects it.
 #[test]
-fn an_offer_with_a_nonce_per_enum_outcome_is_not_created() {
+fn only_the_receiver_checks_the_announcements() {
     let secp = Secp256k1::new();
     let offerer = PartySetup::new(&secp, 1, NETWORK, Amount::from_sat(150_000), 1);
-    let result = create_offer(offer_params(
+    let offer = create_offer(offer_params(
         &secp,
         &offerer,
         enum_contract_info_with_nonces(TOTAL_COLLATERAL, TOTAL_COLLATERAL, 2),
         Amount::from_sat(50_000),
         NETWORK,
         vec![offerer.funding_input.clone()],
+    ))
+    .expect("the offering party chose its own oracle");
+    assert!(matches!(
+        validate_offer_structure(&offer),
+        Err(ContractError::InvalidOffer(_))
     ));
-    assert!(
-        matches!(result, Err(ContractError::InvalidOffer(_))),
-        "unexpected result: {result:?}"
-    );
 }
 
 /// Payout data comes from the counterparty, so a payout the conversion cannot

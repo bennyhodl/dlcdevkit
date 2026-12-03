@@ -8,7 +8,7 @@ use super::context::{
     cet_adaptor_points, context_from_messages, signed_context, verify_contract_signatures,
     ContractContext,
 };
-use super::create::{validate_offer, validate_offer_structure};
+use super::create::{validate_announcements, validate_offer, validate_offer_terms};
 use super::error::ContractError;
 use super::external::{accept_request, complete_accept, sign_contract};
 use super::types::{AcceptOfferParams, AcceptResult};
@@ -60,16 +60,22 @@ pub fn accept_offer(
 /// party applied them when it built it. [`sign_accept`](super::sign_accept)
 /// runs the same checks before it signs.
 pub fn validate_accept(offer: &OfferDlc, accept: &AcceptDlc) -> Result<(), ContractError> {
-    verified_accept_context(offer, accept).map(|_| ())
+    let _ = verified_accept_context(offer, accept)?;
+    validate_announcements(offer)
 }
 
 /// The contract rebuilt from an offer and an accept that pass
-/// [`validate_accept`], with the CET adaptor points both parties sign over.
+/// [`validate_accept`] apart from the oracle announcement check, with the CET
+/// adaptor points both parties sign over.
+///
+/// The offering party signs from this: it chose the oracles, so an oracle
+/// convention the standard check refuses, such as one nonce per enum outcome,
+/// does not stop it from signing.
 pub(crate) fn verified_accept_context(
     offer: &OfferDlc,
     accept: &AcceptDlc,
 ) -> Result<(ContractContext, Vec<(usize, PublicKey)>), ContractError> {
-    validate_offer_structure(offer)?;
+    validate_offer_terms(offer)?;
     let context = context_from_messages(offer, accept)?;
     let adaptor_points =
         cet_adaptor_points(&context.execution_infos, offer.get_total_collateral())?;
