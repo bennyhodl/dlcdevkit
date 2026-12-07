@@ -3,12 +3,15 @@ use crate::contract::tracker::ContractUtxoTracker;
 use crate::error::WalletError;
 use crate::logger::{log_debug, log_error, WriteLog};
 use crate::{chain::EsploraClient, logger::Logger};
-use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
+use bdk_chain::spk_client::SyncRequest;
 use bdk_esplora::EsploraAsyncExt;
 use bdk_wallet::coin_selection::{
     BranchAndBoundCoinSelection, CoinSelectionAlgorithm, SingleRandomDraw,
 };
-use bdk_wallet::{KeychainKind, PersistedWallet, Update, Utxo, WalletEvent, WeightedUtxo};
+use bdk_wallet::descriptor::ExtendedDescriptor;
+use bdk_wallet::keys::KeyMap;
+use bdk_wallet::signer::{SignerError, SignersContainer};
+use bdk_wallet::{PersistedWallet, SignOptions, Update, Utxo, Wallet, WalletEvent, WeightedUtxo};
 use bitcoin::key::rand::thread_rng;
 use bitcoin::{Address, Amount, FeeRate, ScriptBuf};
 use ddk_manager::contract::Contract;
@@ -23,6 +26,41 @@ type Result<T> = std::result::Result<T, WalletError>;
 const STOP_GAP: usize = 50;
 /// The number of esplora requests a scan makes in parallel.
 const PARALLEL_REQUESTS: usize = 5;
+
+/// The keys that sign for the wallet's two keychains.
+///
+/// The BDK wallet is no longer the place for signing keys (its own signing
+/// API is deprecated since 3.2), so the wallet actor keeps them beside it and
+/// signs through [`Wallet::sign_with_signers`]: the same signing the deprecated
+/// `Wallet::sign` ran, over the same two containers, external first.
+pub struct WalletSigners {
+    external: SignersContainer,
+    internal: SignersContainer,
+}
+
+impl WalletSigners {
+    /// Builds the signers from the descriptors the wallet was created with.
+    pub fn new(
+        external: &(ExtendedDescriptor, KeyMap),
+        internal: &(ExtendedDescriptor, KeyMap),
+        secp: &bitcoin::secp256k1::Secp256k1<bitcoin::secp256k1::All>,
+    ) -> Self {
+        Self {
+            external: SignersContainer::build(external.1.clone(), &external.0, secp),
+            internal: SignersContainer::build(internal.1.clone(), &internal.0, secp),
+        }
+    }
+
+    /// Signs and finalizes, in place, every input the wallet owns.
+    pub fn sign(
+        &self,
+        wallet: &Wallet,
+        psbt: &mut bitcoin::Psbt,
+        options: SignOptions,
+    ) -> std::result::Result<bool, SignerError> {
+        wallet.sign_with_signers(psbt, &[&self.external, &self.internal], options)
+    }
+}
 
 #[tracing::instrument(skip_all)]
 pub async fn sync(
@@ -52,18 +90,9 @@ pub async fn sync(
     );
     let sync_result = if prev_tip.height() == 0 {
         log_debug!(logger, "Performing a full chain scan.");
-        let mut spk_iters = wallet.all_unbounded_spk_iters();
-        let external_spks = spk_iters
-            .remove(&KeychainKind::External)
-            .expect("wallet has an external keychain");
-        let internal_spks = spk_iters
-            .remove(&KeychainKind::Internal)
-            .expect("wallet has an internal keychain");
-        let chain = FullScanRequest::builder()
-            .spks_for_keychain(KeychainKind::External, external_spks)
-            .spks_for_keychain(KeychainKind::Internal, internal_spks)
-            .chain_tip(prev_tip)
-            .build();
+        // The request owns its script iterators; the ones the wallet hands
+        // out borrow it, and the borrow must end before the update applies.
+        let chain = wallet.start_full_scan().build();
         let sync = blockchain
             .async_client
             .full_scan(chain, STOP_GAP, PARALLEL_REQUESTS)
@@ -324,9 +353,11 @@ pub struct CoinControl {
 
 /// Builds, signs, and broadcasts a spend to `address`, then persists the
 /// wallet so the revealed change index survives a restart.
-#[tracing::instrument(skip(wallet, blockchain, storage))]
+#[tracing::instrument(skip(wallet, signers, blockchain, storage))]
+#[allow(clippy::too_many_arguments)]
 pub async fn send(
     wallet: &mut PersistedWallet<WalletStorage>,
+    signers: &WalletSigners,
     blockchain: &EsploraClient,
     storage: &mut WalletStorage,
     address: Address,
@@ -356,14 +387,15 @@ pub async fn send(
         builder.exclude_below_confirmations(min_confirmations);
     }
     let psbt = builder.finish()?;
-    sign_and_broadcast(wallet, blockchain, storage, psbt).await
+    sign_and_broadcast(wallet, signers, blockchain, storage, psbt).await
 }
 
 /// Builds, signs, and broadcasts an RBF replacement of `txid` at the
 /// higher `fee_rate`. RBF is on by default for wallet transactions.
-#[tracing::instrument(skip(wallet, blockchain, storage))]
+#[tracing::instrument(skip(wallet, signers, blockchain, storage))]
 pub async fn bump_fee(
     wallet: &mut PersistedWallet<WalletStorage>,
+    signers: &WalletSigners,
     blockchain: &EsploraClient,
     storage: &mut WalletStorage,
     txid: bitcoin::Txid,
@@ -372,18 +404,19 @@ pub async fn bump_fee(
     let mut builder = wallet.build_fee_bump(txid)?;
     builder.fee_rate(fee_rate);
     let psbt = builder.finish()?;
-    sign_and_broadcast(wallet, blockchain, storage, psbt).await
+    sign_and_broadcast(wallet, signers, blockchain, storage, psbt).await
 }
 
 /// Signs a built PSBT, broadcasts the transaction, and persists the
 /// wallet so the revealed change index survives a restart.
 async fn sign_and_broadcast(
     wallet: &mut PersistedWallet<WalletStorage>,
+    signers: &WalletSigners,
     blockchain: &EsploraClient,
     storage: &mut WalletStorage,
     mut psbt: bitcoin::Psbt,
 ) -> Result<bitcoin::Txid> {
-    wallet.sign(&mut psbt, bdk_wallet::SignOptions::default())?;
+    signers.sign(wallet, &mut psbt, SignOptions::default())?;
     let tx = psbt.extract_tx().map_err(|_| WalletError::ExtractTx)?;
     let txid = tx.compute_txid();
     blockchain
