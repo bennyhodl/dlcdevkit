@@ -47,6 +47,17 @@ static AUTOMATIC_REFUND: Lazy<bool> = Lazy::new(|| match std::env::var("AUTOMATI
     Err(_) => true,
 });
 
+/// Automatically broadcast the CET of an attested contract in
+/// `check_confirmed_contracts`. Set the `AUTOMATIC_CLOSE` environment variable
+/// to `false` to leave that broadcast to someone else: the periodic check then
+/// still follows a CET that is already on the network, to `PreClosed` and
+/// `Closed`, but never sends one. [`Manager::close_confirmed_contract`] still
+/// broadcasts.
+static AUTOMATIC_CLOSE: Lazy<bool> = Lazy::new(|| match std::env::var("AUTOMATIC_CLOSE") {
+    Ok(val) => val.parse().unwrap_or(true),
+    Err(_) => true,
+});
+
 /// The delay to set the refund value to.
 pub const REFUND_DELAY: u32 = 86400 * 7;
 /// Tolerance for local clock skew: an oracle event is only considered matured
@@ -1054,9 +1065,13 @@ where
                         contract,
                         cet,
                         attestations.iter().map(|x| x.1.clone()).collect(),
+                        *AUTOMATIC_CLOSE,
                     )
                     .await
                 {
+                    // The CET is held: the contract is live, so check it like
+                    // any other confirmed contract below.
+                    Ok(Contract::Confirmed(_)) => {}
                     Ok(closed_contract) => {
                         log_info!(
                             self.logger,
@@ -1231,6 +1246,7 @@ where
                     &contract,
                     cet,
                     attestations.into_iter().map(|x| x.1).collect(),
+                    true,
                 )
                 .await
             {
@@ -1286,8 +1302,33 @@ where
         if status == ConfirmationStatus::NotFound {
             // The closing transaction is not in the mempool and not in a
             // block. It was evicted from the mempool, or the chain source has
-            // not seen it yet. Broadcast it again — the network accepts a
-            // transaction it already knows without an error.
+            // not seen it yet.
+            let is_cet = contract
+                .signed_contract
+                .accepted_contract
+                .dlc_transactions
+                .cets
+                .iter()
+                .any(|cet| cet.compute_txid() == broadcasted_txid);
+            if is_cet && !*AUTOMATIC_CLOSE {
+                // With `AUTOMATIC_CLOSE` off the periodic check never sends a
+                // CET, whether a manual close sent it or someone else did.
+                // The CET no longer spends the funding output, so move the
+                // contract back to confirmed. The periodic check follows the
+                // CET from there once it is broadcast again, and a manual
+                // close sends it again.
+                log_info!(self.logger,
+                    "CET not found in mempool or on-chain, and AUTOMATIC_CLOSE is off. Moving contract back to confirmed. close_txid={} contract_id={}",
+                    broadcasted_txid.to_string(),
+                    contract.signed_contract.accepted_contract.get_contract_id_string(),
+                );
+                return self
+                    .store
+                    .update_contract(&Contract::Confirmed(contract.signed_contract.clone()))
+                    .await;
+            }
+            // Broadcast it again — the network accepts a transaction it
+            // already knows without an error.
             match self.blockchain.send_transaction(&contract.signed_cet).await {
                 Ok(()) => {
                     log_warn!(self.logger,
@@ -1373,33 +1414,53 @@ where
         Ok(())
     }
 
+    /// Returns the state a confirmed contract moves to, given where its signed
+    /// CET is on the network: `PreClosed` below `NB_CONFIRMATIONS`, `Closed`
+    /// from there.
+    ///
+    /// A CET with no confirmation is sent when `may_broadcast` is set.
+    /// Otherwise a CET in the mempool still pre-closes the contract, and a CET
+    /// the network does not know leaves it `Confirmed`.
     #[tracing::instrument(skip_all, level = "debug")]
     async fn close_contract(
         &self,
         contract: &SignedContract,
         signed_cet: Transaction,
         attestations: Vec<OracleAttestation>,
+        may_broadcast: bool,
     ) -> Result<Contract, Error> {
-        // A CET that was not broadcast yet is not found on the network, so
-        // count it as zero confirmations.
-        let confirmations = self
+        let status = self
             .blockchain
             .get_transaction_confirmations(&signed_cet.compute_txid())
-            .await?
-            .confirmations();
+            .await?;
+        let confirmations = status.confirmations();
 
         if confirmations < 1 {
-            log_info!(
-                self.logger,
-                "Broadcasting signed CET. txid={} contract_id={}",
-                signed_cet.compute_txid().to_string(),
-                contract.accepted_contract.get_contract_id_string()
-            );
-            // TODO(tibo): if this fails because another tx is already in
-            // mempool or blockchain, we might have been cheated. There is
-            // not much to be done apart from possibly extracting a fraud
-            // proof but ideally it should be handled.
-            self.blockchain.send_transaction(&signed_cet).await?;
+            if may_broadcast {
+                log_info!(
+                    self.logger,
+                    "Broadcasting signed CET. txid={} contract_id={}",
+                    signed_cet.compute_txid().to_string(),
+                    contract.accepted_contract.get_contract_id_string()
+                );
+                // TODO(tibo): if this fails because another tx is already in
+                // mempool or blockchain, we might have been cheated. There is
+                // not much to be done apart from possibly extracting a fraud
+                // proof but ideally it should be handled.
+                self.blockchain.send_transaction(&signed_cet).await?;
+            } else if status == ConfirmationStatus::NotFound {
+                log_info!(
+                    self.logger,
+                    "Holding attested contract: AUTOMATIC_CLOSE is off and its CET is not on the network. contract_id={} outcomes={:?} txid={}",
+                    contract.accepted_contract.get_contract_id_string(),
+                    attestations
+                        .iter()
+                        .map(|a| &a.outcomes)
+                        .collect::<Vec<_>>(),
+                    signed_cet.compute_txid().to_string()
+                );
+                return Ok(Contract::Confirmed(contract.clone()));
+            }
 
             let preclosed_contract = PreClosedContract {
                 signed_contract: contract.clone(),
