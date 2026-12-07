@@ -6,6 +6,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+
+- `AUTOMATIC_CLOSE` environment variable. Set it to `false` and the periodic
+  check no longer broadcasts the CET of an attested contract. It still follows
+  a CET someone else broadcasts, to `PreClosed` and `Closed`, and does not
+  resend a CET it cannot find. `close_confirmed_contract` still broadcasts.
+  Defaults to `true`.
+
 ### Removed
 
 - DLC channel management, persistence, and chain monitoring.

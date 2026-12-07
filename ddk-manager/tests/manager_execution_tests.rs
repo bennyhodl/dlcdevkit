@@ -4,7 +4,7 @@ mod test_utils;
 
 use bitcoin::hashes::Hash;
 use bitcoin::Amount;
-use bitcoincore_rpc::Client;
+use bitcoincore_rpc::{Client, RpcApi};
 use ddk::chain::EsploraClient;
 use ddk::logger::Logger;
 use ddk::oracle::memory::MemoryOracle;
@@ -19,7 +19,8 @@ use ddk_manager::contract::{
 };
 use ddk_manager::manager::Manager;
 use ddk_manager::{
-    Blockchain, CachedContractSignerProvider, ContractId, Oracle, SimpleSigner, Storage,
+    Blockchain, CachedContractSignerProvider, ContractId, ContractSignerProvider, Oracle,
+    SimpleSigner, Storage,
 };
 use ddk_messages::oracle_msgs::OracleAttestation;
 use ddk_messages::payout_overrides::PAYOUT_SCRIPT_OVERRIDES_TYPE;
@@ -27,10 +28,13 @@ use ddk_messages::{
     AcceptDlc, OfferDlc, OverrideOutcome, PayoutScriptOverride, PayoutScriptOverrides, SignDlc,
 };
 use ddk_messages::{CetAdaptorSignatures, Message};
+use ddk_testenv::TestEnv;
 use lightning::ln::wire::Type;
 use lightning::util::ser::Writeable;
 use secp256k1_zkp::rand::{thread_rng, RngCore};
-use secp256k1_zkp::{ecdsa::Signature, EcdsaAdaptorSignature, PublicKey, XOnlyPublicKey};
+use secp256k1_zkp::{
+    ecdsa::Signature, EcdsaAdaptorSignature, PublicKey, Secp256k1, XOnlyPublicKey,
+};
 use serde_json::from_str;
 use std::collections::HashMap;
 use std::sync::{
@@ -191,6 +195,9 @@ async fn numerical_common_diff_nb_digits(
 #[derive(Eq, PartialEq, Clone, Debug)]
 enum TestPath {
     Close,
+    /// Let the oracle attest with `AUTOMATIC_CLOSE` off, then settle with a
+    /// CET that bitcoind broadcasts. See [`held_close_path`].
+    HeldClose,
     /// Close with the given party settling first.
     CloseBy(Party),
     /// Close, with the given party settling first, a contract whose offer
@@ -479,6 +486,62 @@ async fn enum_single_oracle_test() {
         get_enum_test_params(1, 1, None).await,
         TestPath::Close,
         false,
+    )
+    .await;
+}
+
+/// `AUTOMATIC_CLOSE` is read once per process, so a test of the switch turned
+/// off cannot share a process with the tests of the default. This starts the
+/// test binary again with `AUTOMATIC_CLOSE=false` and only `test_name`
+/// selected, and returns whether the caller is that child and runs the test.
+fn runs_without_automatic_close(test_name: &str) -> bool {
+    if std::env::var("AUTOMATIC_CLOSE").as_deref() == Ok("false") {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test_name, "--exact", "--ignored", "--nocapture"])
+        .env("AUTOMATIC_CLOSE", "false")
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .expect("Error starting the test binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    print!("{stdout}");
+    // A name that selects no test passes with nothing run.
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{test_name} did not pass with AUTOMATIC_CLOSE=false"
+    );
+    false
+}
+
+/// With `AUTOMATIC_CLOSE` off, the periodic check reads the attestation but
+/// does not broadcast the CET, and follows the CET once bitcoind broadcasts it.
+#[tokio::test]
+#[ignore]
+async fn enum_single_oracle_held_close_test() {
+    if !runs_without_automatic_close("enum_single_oracle_held_close_test") {
+        return;
+    }
+    manager_execution_test(
+        get_enum_test_params(1, 1, None).await,
+        TestPath::HeldClose,
+        false,
+    )
+    .await;
+}
+
+/// With `AUTOMATIC_CLOSE` off, a manual close still broadcasts the CET and
+/// closes the contract.
+#[tokio::test]
+#[ignore]
+async fn enum_single_oracle_held_manual_close_test() {
+    if !runs_without_automatic_close("enum_single_oracle_held_manual_close_test") {
+        return;
+    }
+    manager_execution_test(
+        get_enum_test_params(1, 1, None).await,
+        TestPath::Close,
+        true,
     )
     .await;
 }
@@ -1712,6 +1775,10 @@ async fn manager_execution_test_inner(
             )
             .await
         }
+        TestPath::HeldClose => {
+            fund_contract(&mut ctx, contract_id, accept_msg).await;
+            held_close_path(&mut ctx, &env, &test_params, contract_id).await
+        }
         TestPath::CloseBy(closer) => {
             fund_contract(&mut ctx, contract_id, accept_msg).await;
             close_path(&mut ctx, &test_params, contract_id, *closer, manual_close).await
@@ -1892,6 +1959,94 @@ async fn close_path(
     } else {
         periodic_check!(ctx.manager(first), contract_id, PreClosed);
         periodic_check!(ctx.manager(second), contract_id, PreClosed);
+    }
+}
+
+/// Settles an attested contract with `AUTOMATIC_CLOSE` off. Neither party
+/// sends the CET, nor resends one it only learned of. Once someone else
+/// broadcasts it through bitcoind, both follow it to `PreClosed` and then
+/// `Closed`.
+async fn held_close_path(
+    ctx: &mut TestContext,
+    env: &TestEnv,
+    test_params: &TestParams,
+    contract_id: ContractId,
+) {
+    test_utils::set_time((EVENT_MATURITY as u64) + ddk_manager::manager::MATURITY_SKEW_SECS + 1);
+
+    periodic_check!(ctx.bob, contract_id, Confirmed);
+    periodic_check!(ctx.alice, contract_id, Confirmed);
+
+    let Contract::Confirmed(signed) = ctx.contract(Party::Bob, &contract_id).await else {
+        unreachable!("the state was just asserted");
+    };
+    // bitcoind has every transaction the esplora client sent once the call
+    // returns, so a funding output it reports unspent, mempool included,
+    // means neither party sent a CET.
+    let fund = signed
+        .accepted_contract
+        .dlc_transactions
+        .get_fund_outpoint();
+    let assert_no_cet_sent = |sink: &Client| {
+        assert!(
+            sink.get_tx_out(&fund.txid, fund.vout, Some(true))
+                .expect("RPC Error")
+                .is_some(),
+            "a party sent a CET with AUTOMATIC_CLOSE off"
+        );
+    };
+    assert_no_cet_sent(&ctx.sink);
+
+    // Bob's CET for the attested outcome, built and broadcast outside ddk.
+    let offered = &signed.accepted_contract.offered_contract;
+    let signer = ctx
+        .bob_wallet
+        .derive_contract_signer(offered.keys_id())
+        .expect("Error deriving the contract signer");
+    let cet = ddk_manager::contract_updater::get_signed_cet(
+        &Secp256k1::new(),
+        &signed,
+        &offered.contract_info[0],
+        &signed.accepted_contract.adaptor_infos[0],
+        &get_attestations(test_params).await,
+        &signer,
+        &Arc::new(Logger::disabled("held_close".to_string())),
+    )
+    .expect("Error signing the CET");
+
+    // Alice learns of the CET before it reaches the network. It is a CET she
+    // only observed, so she must not send it: she finds it missing and moves
+    // back to confirmed.
+    ctx.alice
+        .lock()
+        .await
+        .on_counterparty_close(&signed, cet.clone(), 0)
+        .await
+        .expect("Error registering counterparty close");
+    assert_contract_state!(ctx.alice, contract_id, PreClosed);
+    periodic_check!(ctx.alice, contract_id, Confirmed);
+    assert_no_cet_sent(&ctx.sink);
+
+    let cet_txid = ctx.sink.send_raw_transaction(&cet).expect("RPC Error");
+    env.wait_for_tx(&cet_txid);
+
+    periodic_check!(ctx.bob, contract_id, PreClosed);
+    periodic_check!(ctx.alice, contract_id, PreClosed);
+
+    // More than `NB_CONFIRMATIONS`: 3 by default, 6 in CI.
+    ctx.mine(10).await;
+
+    periodic_check!(ctx.bob, contract_id, Closed);
+    periodic_check!(ctx.alice, contract_id, Closed);
+    for party in [Party::Bob, Party::Alice] {
+        let Contract::Closed(closed) = ctx.contract(party, &contract_id).await else {
+            unreachable!("the state was just asserted");
+        };
+        assert_eq!(
+            closed.signed_cet.map(|cet| cet.compute_txid()),
+            Some(cet_txid),
+            "the contract must close with the CET bitcoind broadcast"
+        );
     }
 }
 
