@@ -36,6 +36,7 @@ use crate::error::{wallet_err_to_manager_err, WalletError};
 use crate::logger::Logger;
 use crate::logger::{log_error, log_info, WriteLog};
 use crate::wallet::address::AddressGenerator;
+use crate::wallet::command::WalletSigners;
 use crate::{chain::EsploraClient, Storage};
 use bdk_wallet::descriptor::IntoWalletDescriptor;
 use bdk_wallet::AsyncWalletPersister;
@@ -352,12 +353,13 @@ impl DlcDevKitWallet {
         let internal_descriptor =
             Bip84(xprv, KeychainKind::Internal).into_wallet_descriptor(&secp, network.into())?;
 
+        let signers = WalletSigners::new(&external_descriptor, &internal_descriptor, &secp);
+
         let mut storage = WalletStorage(storage);
 
         let load_wallet = Wallet::load()
             .descriptor(KeychainKind::External, Some(external_descriptor.clone()))
             .descriptor(KeychainKind::Internal, Some(internal_descriptor.clone()))
-            .extract_keys()
             .check_network(network)
             .load_wallet_async(&mut storage)
             .await
@@ -472,6 +474,7 @@ impl DlcDevKitWallet {
                     } => {
                         let result = command::send(
                             &mut wallet,
+                            &signers,
                             &blockchain,
                             &mut storage,
                             address,
@@ -491,6 +494,7 @@ impl DlcDevKitWallet {
                     } => {
                         let result = command::bump_fee(
                             &mut wallet,
+                            &signers,
                             &blockchain,
                             &mut storage,
                             txid,
@@ -547,7 +551,7 @@ impl DlcDevKitWallet {
                         // owns. A caller that walks a funding transaction
                         // input-by-input finds later inputs already
                         // finalized, so the signing work is done one time.
-                        let result = match wallet.sign(&mut psbt, sign_opts) {
+                        let result = match signers.sign(&wallet, &mut psbt, sign_opts) {
                             Ok(_) => {
                                 // A signed funding transaction can stay
                                 // unbroadcast while the counterparty
