@@ -9,10 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `AUTOMATIC_CLOSE` environment variable. Set it to `false` and the periodic
-  check no longer broadcasts the CET of an attested contract. It still follows
-  a CET someone else broadcasts, to `PreClosed` and `Closed`, and does not
-  resend a CET it cannot find. `close_confirmed_contract` still broadcasts.
-  Defaults to `true`.
+  check no longer broadcasts the CET of an attested contract or the refund of
+  an expired contract (even when `AUTOMATIC_REFUND` is left at its default
+  `true`). It still follows a CET or refund someone else broadcasts, to
+  `PreClosed`, `Closed`, or `Refunded`, and does not resend a CET it cannot
+  find. `close_confirmed_contract` and `check_and_broadcast_refund` still
+  broadcast. Defaults to `true`.
 
 ### Removed
 

@@ -198,6 +198,10 @@ enum TestPath {
     /// Let the oracle attest with `AUTOMATIC_CLOSE` off, then settle with a
     /// CET that bitcoind broadcasts. See [`held_close_path`].
     HeldClose,
+    /// Let an attested contract pass its refund locktime with
+    /// `AUTOMATIC_CLOSE` off (and `AUTOMATIC_REFUND` at its default), then
+    /// refund manually. See [`held_refund_path`].
+    HeldRefund,
     /// Close with the given party settling first.
     CloseBy(Party),
     /// Close, with the given party settling first, a contract whose offer
@@ -501,6 +505,7 @@ fn runs_without_automatic_close(test_name: &str) -> bool {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([test_name, "--exact", "--ignored", "--nocapture"])
         .env("AUTOMATIC_CLOSE", "false")
+        .env_remove("AUTOMATIC_REFUND")
         .stderr(std::process::Stdio::inherit())
         .output()
         .expect("Error starting the test binary");
@@ -542,6 +547,24 @@ async fn enum_single_oracle_held_manual_close_test() {
         get_enum_test_params(1, 1, None).await,
         TestPath::Close,
         true,
+    )
+    .await;
+}
+
+/// With `AUTOMATIC_CLOSE` off (and `AUTOMATIC_REFUND` at its default `true`),
+/// the periodic check holds an expired contract past its refund locktime, while
+/// a manual refund still broadcasts and the counterparty follows it to
+/// `Refunded`.
+#[tokio::test]
+#[ignore]
+async fn enum_single_oracle_held_refund_test() {
+    if !runs_without_automatic_close("enum_single_oracle_held_refund_test") {
+        return;
+    }
+    manager_execution_test(
+        get_enum_test_params(1, 1, None).await,
+        TestPath::HeldRefund,
+        false,
     )
     .await;
 }
@@ -1779,6 +1802,10 @@ async fn manager_execution_test_inner(
             fund_contract(&mut ctx, contract_id, accept_msg).await;
             held_close_path(&mut ctx, &env, &test_params, contract_id).await
         }
+        TestPath::HeldRefund => {
+            fund_contract(&mut ctx, contract_id, accept_msg).await;
+            held_refund_path(&mut ctx, contract_id).await
+        }
         TestPath::CloseBy(closer) => {
             fund_contract(&mut ctx, contract_id, accept_msg).await;
             close_path(&mut ctx, &test_params, contract_id, *closer, manual_close).await
@@ -2048,6 +2075,47 @@ async fn held_close_path(
             "the contract must close with the CET bitcoind broadcast"
         );
     }
+}
+
+/// Runs an attested contract past its refund locktime with `AUTOMATIC_CLOSE`
+/// off and `AUTOMATIC_REFUND` at its default `true`. Neither party broadcasts
+/// the CET or the refund on `periodic_check`. Once one party manually
+/// broadcasts the refund and it confirms, the other follows it to `Refunded`.
+async fn held_refund_path(ctx: &mut TestContext, contract_id: ContractId) {
+    test_utils::set_time(((EVENT_MATURITY + ddk_manager::manager::REFUND_DELAY) as u64) + 1);
+    ctx.mine(10).await;
+    ctx.sync_wallets().await;
+
+    periodic_check!(ctx.bob, contract_id, Confirmed);
+    periodic_check!(ctx.alice, contract_id, Confirmed);
+
+    let Contract::Confirmed(signed) = ctx.contract(Party::Bob, &contract_id).await else {
+        unreachable!("the state was just asserted");
+    };
+    let fund = signed
+        .accepted_contract
+        .dlc_transactions
+        .get_fund_outpoint();
+    assert!(
+        ctx.sink
+            .get_tx_out(&fund.txid, fund.vout, Some(true))
+            .expect("RPC Error")
+            .is_some(),
+        "a party sent a CET or refund with AUTOMATIC_CLOSE off"
+    );
+
+    ctx.bob
+        .lock()
+        .await
+        .check_and_broadcast_refund(&contract_id)
+        .await
+        .expect("Error manually broadcasting refund");
+    assert_contract_state!(ctx.bob, contract_id, Refunded);
+
+    ctx.mine(1).await;
+    ctx.sync_wallets().await;
+
+    periodic_check!(ctx.alice, contract_id, Refunded);
 }
 
 /// The broadcast CET must be one of the CETs of the contract info whose oracle

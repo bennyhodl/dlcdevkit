@@ -41,18 +41,20 @@ static NB_CONFIRMATIONS: Lazy<u32> = Lazy::new(|| match std::env::var("NB_CONFIR
     Err(_) => DEFAULT_NB_CONFIRMATIONS,
 });
 
-/// Automatically broadcast the refund transaction in `check_confirmed_contracts`
+/// Automatically broadcast the refund transaction in `check_confirmed_contracts`.
+/// Also suppressed when `AUTOMATIC_CLOSE` is `false`.
 static AUTOMATIC_REFUND: Lazy<bool> = Lazy::new(|| match std::env::var("AUTOMATIC_REFUND") {
     Ok(val) => val.parse().unwrap_or(true),
     Err(_) => true,
 });
 
-/// Automatically broadcast the CET of an attested contract in
-/// `check_confirmed_contracts`. Set the `AUTOMATIC_CLOSE` environment variable
-/// to `false` to leave that broadcast to someone else: the periodic check then
-/// still follows a CET that is already on the network, to `PreClosed` and
-/// `Closed`, but never sends one. [`Manager::close_confirmed_contract`] still
-/// broadcasts.
+/// Automatically broadcast unilateral closing transactions (attested CETs and
+/// refunds) in `check_confirmed_contracts`. Set the `AUTOMATIC_CLOSE`
+/// environment variable to `false` to leave those broadcasts to someone else:
+/// the periodic check then still follows a CET or refund that is already on the
+/// network, to `PreClosed`, `Closed`, or `Refunded`, and never sends one.
+/// [`Manager::close_confirmed_contract`] and
+/// [`Manager::check_and_broadcast_refund`] still broadcast.
 static AUTOMATIC_CLOSE: Lazy<bool> = Lazy::new(|| match std::env::var("AUTOMATIC_CLOSE") {
     Ok(val) => val.parse().unwrap_or(true),
     Err(_) => true,
@@ -1575,20 +1577,26 @@ where
                 .dlc_transactions
                 .refund
                 .compute_txid();
-            let confirmations = self
+            let status = self
                 .blockchain
                 .get_transaction_confirmations(&refund_txid)
-                .await?
-                .confirmations();
+                .await?;
 
-            if confirmations > 0 {
+            if status.confirmations() > 0 {
                 // Counterparty (or we) already broadcast the refund tx. Update state.
                 self.store
                     .update_contract(&Contract::Refunded(contract.clone()))
                     .await?;
-            } else if *AUTOMATIC_REFUND {
+            } else if *AUTOMATIC_CLOSE && *AUTOMATIC_REFUND {
                 self.check_and_broadcast_refund(&contract.accepted_contract.get_contract_id())
                     .await?;
+            } else if status == ConfirmationStatus::NotFound {
+                log_info!(
+                    self.logger,
+                    "Holding expired contract refund: automatic close/refund is off and its refund is not on the network. contract_id={} refund_txid={}",
+                    contract.accepted_contract.get_contract_id_string(),
+                    refund_txid.to_string(),
+                );
             }
         }
 
