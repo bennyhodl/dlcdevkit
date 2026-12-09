@@ -189,7 +189,9 @@
 //! broadcast it with the chain client of your choice (for example
 //! [`ddk_manager::Blockchain::send_transaction`] implemented by
 //! [`crate::chain::EsploraClient`]). Persisting messages for later execution
-//! is likewise the caller's responsibility.
+//! is likewise the caller's responsibility. A wallet that labels its contract
+//! transactions (BIP-329) takes the text from [`labels`](crate::contract::labels),
+//! so its export reads the same as DDK's own wallet's.
 //!
 //! Whether a contract is funded, confirmed, or closed is chain state, not
 //! message state. [`tracker::ContractUtxoTracker`](crate::contract::tracker::ContractUtxoTracker)
@@ -202,6 +204,7 @@
 
 pub mod advanced;
 pub mod external;
+pub mod labels;
 pub mod signing;
 pub mod tracker;
 
